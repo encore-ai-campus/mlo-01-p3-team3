@@ -41,38 +41,48 @@ def main(argv=None):
     started = stamp()
     client = MongoClient(os.environ[args.mongo_uri_env], replicaSet=args.replica_set, tz_aware=True,
         serverSelectionTimeoutMS=5000, socketTimeoutMS=60000, retryWrites=False)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    # Written as read, 100 observations at a time: holding the whole batch as rows, one string and
+    # its bytes took about 1 GB per 1000 observations (2026-10-28). The bytes are the same.
+    partial = args.output.with_name('.' + args.output.name + '.partial')
+    checksum, size, count, first, last = hashlib.sha256(), 0, 0, None, None
     try:
         db = client.get_database(args.database, read_preference=ReadPreference.PRIMARY, read_concern=ReadConcern('majority'))
-        rows = []
-        for start in range(0, len(keys), 100):
-            chunk = keys[start:start+100]
-            docs = {d['observation_key']:wire_document(d) for d in db['raw_products'].find({'observation_key':{'$in':chunk}})}
-            states = {s['observation_key']:s for s in db['ingestion_observations'].find({'observation_key':{'$in':chunk}},
-                {'_id':0,'observation_key':1,'image_state_vector':1,'image_state_revision':1,
-                 'image_state_fingerprint':1,'image_state_checked_at':1})}
-            for key in chunk:
-                if key not in docs or key not in states:
-                    raise SystemExit('SOURCE_OBSERVATION_MISSING')
-                state = dict(states[key], raw_document_id=docs[key]['_id'])
-                if hasattr(state.get('image_state_checked_at'), 'isoformat'):
-                    state['image_state_checked_at'] = state['image_state_checked_at'].isoformat()
-                rows.append(dict(document=docs[key], image_state=state))
+        with partial.open('wb') as stream:
+            for start in range(0, len(keys), 100):
+                chunk = keys[start:start+100]
+                docs = {d['observation_key']:wire_document(d) for d in db['raw_products'].find({'observation_key':{'$in':chunk}})}
+                states = {s['observation_key']:s for s in db['ingestion_observations'].find({'observation_key':{'$in':chunk}},
+                    {'_id':0,'observation_key':1,'image_state_vector':1,'image_state_revision':1,
+                     'image_state_fingerprint':1,'image_state_checked_at':1})}
+                for key in chunk:
+                    if key not in docs or key not in states:
+                        raise SystemExit('SOURCE_OBSERVATION_MISSING')
+                    state = dict(states[key], raw_document_id=docs[key]['_id'])
+                    if hasattr(state.get('image_state_checked_at'), 'isoformat'):
+                        state['image_state_checked_at'] = state['image_state_checked_at'].isoformat()
+                    line = (canonical(dict(document=docs[key], image_state=state)) + '\n').encode('utf-8')
+                    stream.write(line)
+                    checksum.update(line)
+                    size, count = size + len(line), count + 1
+                    collected = utc(docs[key]['collected_at'])
+                    first, last = min(first or collected, collected), max(last or collected, collected)
+        partial.replace(args.output)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
     finally:
         client.close()
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    body = ''.join(canonical(row) + '\n' for row in rows).encode('utf-8')
-    args.output.write_bytes(body)
-    times = sorted(utc(r['document']['collected_at']) for r in rows)
     completed = stamp()
     manifest = dict(schema_version=1, crawl_batch_id=args.batch, status='SOURCE_COMPLETE',
-        required_sources=['danawa'], completed_sources=['danawa'], event_count=len(rows),
-        input_sha256=hashlib.sha256(body).hexdigest(), input_bytes=len(body),
-        started_at=started, completed_at=completed, source_collected_from=times[0], source_collected_to=times[-1],
+        required_sources=['danawa'], completed_sources=['danawa'], event_count=count,
+        input_sha256=checksum.hexdigest(), input_bytes=size,
+        started_at=started, completed_at=completed, source_collected_from=first, source_collected_to=last,
         input_semantics='OBSERVATION_SNAPSHOT',
         source_observation_keys_sha256=hashlib.sha256(canonical(sorted(keys)).encode()).hexdigest())
     source_contract(manifest)
     args.manifest.write_text(canonical(manifest), encoding='utf-8')
-    print(json.dumps(dict(status='EXPORTED', events=len(rows), input_bytes=len(body),
+    print(json.dumps(dict(status='EXPORTED', events=count, input_bytes=size,
         input_sha256=manifest['input_sha256'])))
     return 0
 

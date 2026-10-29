@@ -94,6 +94,52 @@ def error_code(exc):
     return code if re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,127}',code) else type(exc).__name__
 
 
+def process_memory():
+    """RSS and its peak (Linux /proc) and glibc heap use: in use vs held free (fragmentation)."""
+    out = {}
+    try:
+        for line in Path('/proc/self/status').read_text().splitlines():
+            if line.startswith(('VmRSS:','VmHWM:')):
+                out[line[:5].lower()+'_mb'] = round(int(line.split()[1])/1024,1)
+        import ctypes
+        class Info(ctypes.Structure):
+            _fields_ = [(n,ctypes.c_size_t) for n in ('arena','ordblks','smblks','hblks','hblkhd','usmblks',
+                                                     'fsmblks','uordblks','fordblks','keepcost')]
+        libc = ctypes.CDLL('libc.so.6')
+        libc.mallinfo2.restype = Info
+        info = libc.mallinfo2()
+        out.update(heap_used_mb=round((info.uordblks+info.hblkhd)/2**20,1),heap_free_mb=round(info.fordblks/2**20,1))
+    except (OSError, AttributeError, ValueError):
+        pass
+    return out
+
+
+class MemoryTrace:
+    """Opt-in diagnosis (PIPELINE_V2_MEMORY_TRACE=<jsonl>): after each served request one line with
+    the process memory and the Python allocation sites that grew most since the first request.
+    RSS growing while traced Python memory stays flat points at the allocator, not at objects."""
+
+    def __init__(self, path):
+        import tracemalloc
+        self.path, self.base = Path(path), None
+        tracemalloc.start(1)
+
+    def record(self, served, command):
+        import gc
+        import tracemalloc
+        gc.collect()
+        snapshot = tracemalloc.take_snapshot().filter_traces((tracemalloc.Filter(False,tracemalloc.__file__),))
+        current, peak = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        self.base = self.base or snapshot
+        top = [dict(site=str(s.traceback[0]),kb=round(s.size/1024),grew_kb=round(s.size_diff/1024),count=s.count)
+               for s in snapshot.compare_to(self.base,'lineno')[:12]]
+        row = dict(served=served,command=command,traced_mb=round(current/2**20,1),traced_peak_mb=round(peak/2**20,1),
+                   objects=len(gc.get_objects()),**process_memory(),top=top)
+        with self.path.open('a',encoding='utf-8') as stream:
+            stream.write(json.dumps(row)+'\n')
+
+
 def serve(args, parser, runner, outbox):
     """Resident worker: one Spark session, ledger, Kafka producer and writer lease for many requests.
 
@@ -131,6 +177,8 @@ def serve(args, parser, runner, outbox):
     # Not at start: writes keep one file per bucket, and a batch arriving during a startup pass
     # waited for it (OPTIMIZE's driver side does not stop on a job cancel).
     dirty, last, served, worker = False, time.monotonic(), 0, None
+    import os
+    trace = MemoryTrace(os.environ['PIPELINE_V2_MEMORY_TRACE']) if os.environ.get('PIPELINE_V2_MEMORY_TRACE') else None
     while not (args.spool/'stop').exists():
         pending = sorted(inbox.glob('*.json'))
         if worker is not None and not worker.is_alive():
@@ -148,9 +196,10 @@ def serve(args, parser, runner, outbox):
             cancel()
             worker.join()
             dirty, worker = dirty or state.get('outcome') != 'DONE', None
-        request, started = pending[0], time.monotonic()
+        request, started, command = pending[0], time.monotonic(), None
         try:
             argv = read(request)['argv']
+            command = str(argv[0]) if argv else None
             try:
                 inner = parser.parse_args(['--config',str(args.config)] + [str(v) for v in argv])
             except SystemExit:
@@ -168,6 +217,16 @@ def serve(args, parser, runner, outbox):
         write(answers/request.name,dict(request=request.stem,wall_ms=round((time.monotonic()-started)*1000,1),result=result))
         request.unlink()
         served += 1
+        if trace:
+            try:
+                trace.record(served,command)
+            except Exception as exc:
+                # A diagnostic must never stop the worker; tracing ends for this run.
+                import sys
+                print(json.dumps(dict(memory_trace='STOPPED',error_code=type(exc).__name__)),file=sys.stderr,flush=True)
+                trace = None
+                import tracemalloc
+                tracemalloc.stop()
     if worker is not None:
         state['cancelled'] = True
         cancel()
