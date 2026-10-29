@@ -86,6 +86,8 @@ def normalize(doc, state, inputs, *, processing_run_id, as_of, processed_at=None
 
     listings=doc['payload']['listings']; detail=doc['payload'].get('detail') or {}
     successful=bool(detail) and detail.get('status','ok')=='ok' and doc['collector_metadata'].get('detail_status')=='ok'
+    # v2: a detail the collector chose not to fetch (listing already sufficient) is no extraction failure.
+    absent='NOT_PROVIDED' if successful else 'NOT_COLLECTED' if doc['collector_metadata'].get('detail_status')=='not_needed' else 'EXTRACTION_FAILED'
     selected=detail.get('selected_product') or {}
     if not selected:
         selected=next((r for r in detail.get('json_ld') or [] if isinstance(r,dict) and
@@ -144,7 +146,7 @@ def normalize(doc, state, inputs, *, processing_run_id, as_of, processed_at=None
         service_category_id=service_id,service_category_code=service_code,mapping_status=mapping_status,
         mapping_version=digest(related['mappings']),registered_raw=registered_raw,registered_year=year,registered_month=month,
         registered_status=reg_status,provider_make_raw=dates.get('make'),provider_make_status='SEMANTICS_UNKNOWN' if dates.get('make') else 'NOT_PROVIDED',
-        width_mm=None,depth_mm=None,height_mm=None,dimension_status='NOT_PROVIDED' if successful else 'EXTRACTION_FAILED',raw_collected_at=doc['collected_at'])
+        width_mm=None,depth_mm=None,height_mm=None,dimension_status=absent,raw_collected_at=doc['collected_at'])
 
     # Every distinct price kind and source time survives; no global minimum selection.
     def offer_identity(seller):
@@ -355,9 +357,9 @@ def normalize(doc, state, inputs, *, processing_run_id, as_of, processed_at=None
             price_observation_keys=sorted(r['price_observation_key'] for r in tables['price_observations'] if r['offer_key']==identity['offer_key']),
             link_observation_keys=sorted(r['link_observation_key'] for r in tables['link_observations'] if r['offer_key']==identity['offer_key'])),detail.get('collected_at'))
     field_status=dict(name='CONFIRMED' if name else 'CONFLICT' if distinct else 'NOT_PROVIDED',mapping=mapping_status,
-        attributes='CONFIRMED' if specifications else 'NOT_PROVIDED' if successful else 'EXTRACTION_FAILED',
-        images='CONFIRMED' if doc['image_refs'] else 'NOT_PROVIDED' if successful else 'EXTRACTION_FAILED',dimensions=product['dimension_status'])
-    field_status.update({k:'CONFIRMED' if product[k] else 'NOT_PROVIDED' if successful else 'EXTRACTION_FAILED'
+        attributes='CONFIRMED' if specifications else absent,
+        images='CONFIRMED' if doc['image_refs'] else absent,dimensions=product['dimension_status'])
+    field_status.update({k:'CONFIRMED' if product[k] else absent
                          for k in ('manufacturer','brand','model')})
     field_status.update(registered_month=reg_status,provider_make=product['provider_make_status'])
     add('product_observations',product,best[0].get('time') if best else None,field_status,

@@ -20,3 +20,8 @@ v2가 쓰는 v1 모듈의 복사본이다. v1(`src/data_pipeline`)은 v2 착수 
   - `snapshot.verify`는 manifest 파일 목록에 없는 VERIFIED 이미지를 stored로 보고 메타데이터만 검사한다.
   - 적재는 스냅샷에 파일이 없으면 `objects.verify_stored`로 객체 전체 sha256을 읽어 확인한다(쓰기 없음). 없으면 `OBJECT_NOT_STORED`, 다르면 `OBJECT_CONTENT_CONFLICT`로 그 slot을 FAILED로 두고 `image_errors`에 남긴다. `ports.ImageStore`·`local.FileObjects`에도 같은 메서드를 추가했다.
 - 같은 입력의 스냅샷 행(원천 문서·`observation_key`·이미지 projection)은 v1 `prepare`와 바이트가 같다(`tests/test_ingest_unit.py`).
+- **손상 객체 집계**: 적재 보고에 `object_conflicts`(이번 적재에서 `OBJECT_CONTENT_CONFLICT`로 FAILED가 된 slot 수)를 더했다. `ingest_cli`는 이 값이 0이어야 `loaded`를 참으로 낸다. 같은 키의 객체가 손상된 경우는 다시 내려받아도 고쳐지지 않으므로 운영자 확인 전까지 수집 실행을 적재 완료로 표시하지 않는다.
+
+## Silver 변경
+
+- `silver/normalize.py`: 크롤러가 목록만으로 충분하다고 판단해 상세를 일부러 받지 않은 관측(`detail_status="not_needed"`)은 상세 필드 상태를 `EXTRACTION_FAILED`가 아니라 `NOT_COLLECTED`로 기록한다(`dimension_status` 포함). 값 선택은 상세 실패와 같다(목록 값만 사용). 다나와 수집기의 `needs_detail`은 지금까지 항상 참이어서 기존 원천에는 `not_needed`가 없다. 그래서 기존 입력의 Silver 출력은 바이트가 같고 `domain.transform.VERSION`은 올리지 않았다.
