@@ -95,6 +95,12 @@ class NativeGoldTests(unittest.TestCase):
             offers.append(identity)
             prices.append(dict(offer,offer_key='o3',observed_at=at,raw_document_id=raw,amount='500',currency='KRW',
                 numeric_status='CONFIRMED',condition_json=canonical(dict(condition,unresolved_evidence_key=key))))
+        # Listing lowest prices: a newer equal-time disagreement and one beyond the age limit are both
+        # passed over, so the fixture's own listing price stays the representative price.
+        listing = next(p for p in first['tables']['price_observations'] if p['price_kind'] == 'LISTING_LOWEST')
+        prices += [dict(listing,observed_at='2026-10-15T05:00:00.000Z',raw_document_id=raw,amount=amount)
+                   for raw, amount in (('g','2000'),('h','2100'))]
+        prices.append(dict(listing,observed_at='2026-09-01T00:00:00.000Z',raw_document_id='i',amount='3000'))
         first['tables']['price_observations'] = first['tables']['price_observations'] + prices
         # Newest link time, so it is not an equal-time conflict with the fixture's own comparison link.
         link = dict(first['tables']['link_observations'][0],link_kind='COMPARISON',structure_status='VALID',source_url='https://x/1',
@@ -129,6 +135,8 @@ class NativeGoldTests(unittest.TestCase):
             self.assertEqual(synthetic['comparison_url'],'https://x/1')
             self.assertIsNone(synthetic['display_name'])
             self.assertIn('o3',{o['identity']['offer_key'] for o in synthetic['offers']})
+            self.assertEqual((synthetic['price_krw'],synthetic['lineage']['price_krw']['observed_at']),
+                             (listing['amount'],listing['observed_at']))
             synthetic_slots = {i['image_slot'] for i in synthetic['images']}
             self.assertIn('gallery-2',synthetic_slots)
             self.assertNotIn('gallery-3',synthetic_slots)

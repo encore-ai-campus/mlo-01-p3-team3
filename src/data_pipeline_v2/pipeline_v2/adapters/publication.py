@@ -78,7 +78,16 @@ class FilePublisher:
 
 
 FIELD_SOURCES=[('name','display_name'),('model_name','model'),('manufacturer','manufacturer'),('brand','brand'),
-    ('width_mm','width_mm'),('depth_mm','depth_mm'),('height_mm','height_mm'),('comparison_url','comparison_url')]
+    ('width_mm','width_mm'),('depth_mm','depth_mm'),('height_mm','height_mm'),('comparison_url','comparison_url'),
+    ('price_krw','price_krw')]
+
+
+def won(amount):
+    """Gold's listing price text as the BIGINT price_krw; anything but a positive whole won is no price."""
+    if amount is None:
+        return None
+    value=Decimal(str(amount))
+    return int(value) if value>0 and value==value.to_integral_value() else None
 
 
 def identity(db, absent, table, key, values):
@@ -269,6 +278,8 @@ class MySQLPublisher:
         incoming={k:group[k] for k in ('manufacturer','brand','width_mm','depth_mm','height_mm')}
         incoming.update(name=group['display_name'],model_name=group['model'],comparison_url=group['comparison_url'])
         lineage=dict(group['lineage']);lineage.update(name=lineage['display_name'],model_name=lineage['model'])
+        # Gold payloads written before the representative price carry neither the value nor its lineage.
+        incoming['price_krw']=won(group.get('price_krw')) if lineage.get('price_krw') else None
         comparable=dict(old or {})
         for field in ('width_mm','depth_mm','height_mm'):
             if incoming.get(field) is not None:incoming[field]=format(Decimal(str(incoming[field])).normalize(),'f')
@@ -290,6 +301,22 @@ class MySQLPublisher:
             if (proof.get('raw_document_id')==evidence.get('raw_document_id') and proof.get('policy_hash')
                     and proof['policy_hash']!=group['normalization_policy_hash']):
                 previous.pop(field)
+        evaluated={r['_id'] for r in group['source_refs']}
+        if 'price_krw' in group and (previous.get('price_krw') or {}).get('raw_document_id') in evaluated:
+            # Gold already weighed the stored price's evidence (an equal-time disagreement may have
+            # rejected it), so its choice stands even when older than the stored proof.
+            previous.pop('price_krw')
+        if 'price_krw' in group and incoming['price_krw'] is None:
+            # Unlike other fields, a missing price clears the stored one: Gold found no listing price
+            # within its age limit, and an old price must not stay as the current one. A Gold that
+            # never weighed the stored evidence clears it only once that evidence is past the limit.
+            from ..domain.transform import PRICE_MAX_AGE_DAYS, _instant
+            from datetime import timedelta
+            stored=prior_lineage.get('price_krw') or {}
+            newest=max(_instant(r['collected_at']) for r in group['source_refs'])
+            if (not stored.get('observed_at') or stored.get('raw_document_id') in evaluated
+                    or _instant(stored['observed_at'])<newest-timedelta(days=PRICE_MAX_AGE_DAYS)):
+                cleared.add('price_krw')
         values,proofs=guarded_projection(comparable,incoming,lineage,previous)
         for name in cleared:
             values.setdefault(name,None)
@@ -327,7 +354,7 @@ class MySQLPublisher:
         values.update(category_id=category['id'],status='ACTIVE',
             dedup_status='SOURCE_IDENTITY_ONLY',attributes_json=canonical(attributes),
             field_status_json=canonical(statuses),
-            field_lineage_json=canonical(stored_lineage),source_refs_json=canonical(source_refs),price_krw=(old or {}).get('price_krw'),
+            field_lineage_json=canonical(stored_lineage),source_refs_json=canonical(source_refs),
             first_collected_at=min(filter(None,[sql_time(group['first_collected_at']),baseline['first_collected_at'] if baseline else None])),
             catalog_ready=True,recommendation_ready=False,comparison_link_ready=bool(values.get('comparison_url',(old or {}).get('comparison_url'))),purchase_link_ready=False,
             quality_reason_codes=canonical(group['quality_reason_codes']),publication_status='DIRECT_PUBLISHED',

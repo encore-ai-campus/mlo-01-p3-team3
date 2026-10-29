@@ -10,7 +10,7 @@ import json
 from itertools import groupby
 
 from ..domain.contracts import canonical, digest, Invalid
-from ..domain.transform import related_policy, condition_identity, VERSION
+from ..domain.transform import related_policy, condition_identity, listing_price, VERSION
 
 SCALARS = ('display_name','manufacturer','brand','model','width_mm','depth_mm','height_mm')
 IMAGE_STRINGS = ('url observed_url role origin selector resolution_status sha256 format extension acquisition_state '
@@ -134,6 +134,8 @@ def gold(product_key, normalized, policy_hash, gold_policy, retracted, layout):
     comparison = latest([r for r in links if r.get('link_kind') == 'COMPARISON' and r.get('structure_status') == 'VALID'],['source_url'])
     output['comparison_url'] = comparison['source_url'] if comparison else None
     lineage['comparison_url'] = dict(observed_at=comparison['_at'],raw_document_id=comparison['_raw']) if comparison else None
+    newest = max((r['collected_at'] for r in raw if r['collected_at'] is not None), default=None)
+    output['price_krw'], lineage['price_krw'] = listing_price(facts(parsed,'price_observations',product_key), newest)
     output['images'] = _images(parsed)
     output['offers'] = _offers(parsed, product_key)
     name = output['display_name']

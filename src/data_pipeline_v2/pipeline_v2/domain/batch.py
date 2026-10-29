@@ -6,7 +6,8 @@ import re
 from .contracts import canonical, digest, verified, utc, Invalid
 
 BATCH_SCHEMA = 1
-CODE_VERSION = 'bounded-batch-2'
+# 3: Gold adds the listing-lowest representative price; earlier batch results must not be reused.
+CODE_VERSION = 'bounded-batch-3'
 OBSERVATION = 'product.observation.snapshot'
 REJECTED = 'product.observation.rejected'
 # Input disposition axis. Quality and stage progress are separate fields.

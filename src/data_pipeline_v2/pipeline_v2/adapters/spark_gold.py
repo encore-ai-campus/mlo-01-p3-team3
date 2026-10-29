@@ -1,5 +1,5 @@
 """Gold selection with DataFrame joins, windows and aggregations on Executors."""
-from ..domain.transform import EVIDENCE_KEYS, VERSION
+from ..domain.transform import EVIDENCE_KEYS, LISTING_PRICE, PRICE_MAX_AGE_DAYS, VERSION
 
 
 def normalized_schema():
@@ -25,7 +25,7 @@ def build_gold(history, policies, gold_policy, retracted=None):
     parsed = history.select('product_key',F.from_json('normalized_json',normalized_schema()).alias('n')).persist()
     refs = parsed.groupBy('product_key').agg(
         F.sort_array(F.collect_list(F.struct(F.col('n.raw_ref.observation_key').alias('key'),F.col('n.raw_ref').alias('value')))).alias('_refs'),
-        F.min('n.raw_ref.collected_at').alias('first_collected_at'),
+        F.min('n.raw_ref.collected_at').alias('first_collected_at'),F.max('n.raw_ref.collected_at').alias('_newest_at'),
         F.min('n.raw_ref.source_code').alias('source_code'),F.min('n.raw_ref.source_product_id').alias('source_product_id'),
         *[F.sort_array(F.flatten(F.collect_list('n.tables.'+table))).alias(name) for table,name in
           [('price_observations','price_observations'),('link_observations','links'),('product_attributes','attributes')]])
@@ -78,6 +78,17 @@ def build_gold(history, policies, gold_policy, retracted=None):
     base = base.join(comparison.select('product_key',F.col('source_url').alias('comparison_url'),
         F.struct(F.col('_at').alias('observed_at'),F.col('_raw').alias('raw_document_id')).alias('_lineage_link')),'product_key','left')
     lineage.append(F.col('_lineage_link').alias('comparison_url'))
+    # Representative price: the newest agreeing confirmed KRW listing lowest price within the age limit
+    # of the product's newest observation (domain.transform.listing_price).
+    listing = facts('price_observations').filter("price_kind = '%s' AND numeric_status = 'CONFIRMED' AND currency = 'KRW' "
+        "AND CAST(amount AS DECIMAL(38,4)) > 0" % LISTING_PRICE).join(base.select('product_key','_newest_at'),'product_key')
+    listing = listing.filter(F.col('observed_at').cast('timestamp') >=
+        F.col('_newest_at').cast('timestamp') - F.expr('INTERVAL %d DAYS' % PRICE_MAX_AGE_DAYS)).drop('_newest_at')
+    representative = latest(listing,['amount'])
+    base = base.join(representative.select('product_key',F.col('amount').alias('price_krw'),
+        F.struct(F.col('_at').alias('observed_at'),F.col('_raw').alias('raw_document_id'),
+                 F.lit(LISTING_PRICE).alias('price_kind')).alias('_lineage_price')),'product_key','left')
+    lineage.append(F.col('_lineage_price').alias('price_krw'))
 
     def add_array(frame, name, value):
         nonlocal base

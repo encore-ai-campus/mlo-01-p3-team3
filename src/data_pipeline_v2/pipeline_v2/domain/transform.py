@@ -7,6 +7,9 @@ from .contracts import canonical, digest, Invalid
 
 VERSION = 'direct-catalog-1'
 RUN = '71eb53dc-645d-45af-a7bc-16a8e9426eb6'
+# Gold rule revision. Bumping it re-evaluates Gold without re-parsing Silver (VERSION keys Silver).
+# 2: listing-lowest representative price.
+GOLD_VERSION = 2
 
 
 def related_policy(policy, references):
@@ -60,6 +63,47 @@ EVIDENCE_KEYS = r'"(unresolved_evidence_key|option_evidence_key)":("[^"]*"|null)
 
 def condition_identity(condition_json):
     return None if condition_json is None else re.sub(EVIDENCE_KEYS, r'"\1":null', condition_json)
+
+
+LISTING_PRICE = 'LISTING_LOWEST'
+
+
+def positive(amount):
+    from decimal import Decimal, InvalidOperation
+    try:
+        return Decimal(str(amount)) > 0
+    except (InvalidOperation, ValueError):
+        return False
+
+
+# A listing price older than this before the product's newest observation is no current price.
+# Listings are crawled weekly, so one missed crawl keeps the price. The reference is the product's
+# own newest observation, not the clock, so the same inputs give the same Gold whenever computed.
+PRICE_MAX_AGE_DAYS = 14
+
+
+def _instant(value):
+    from datetime import datetime
+    return datetime.fromisoformat(value.replace('Z', '+00:00'))
+
+
+def listing_price(prices, latest_at):
+    """Representative price: the newest agreeing confirmed KRW listing lowest price (a comparison
+    aggregate over sellers, never a seller's own price) observed within PRICE_MAX_AGE_DAYS of
+    `latest_at`. Evidence is its smallest raw document id; spark_product and spark_gold select the same."""
+    from datetime import timedelta
+    cutoff = _instant(latest_at) - timedelta(days=PRICE_MAX_AGE_DAYS) if latest_at else None
+    by_time = defaultdict(list)
+    for p in prices:
+        if (p.get('price_kind') == LISTING_PRICE and p.get('numeric_status') == 'CONFIRMED' and p.get('currency') == 'KRW'
+                and p.get('observed_at') and p.get('amount') is not None and positive(p['amount'])
+                and cutoff is not None and _instant(p['observed_at']) >= cutoff):
+            by_time[p['observed_at']].append(p)
+    for at in sorted(by_time, reverse=True):
+        if len({p['amount'] for p in by_time[at]}) == 1:
+            raw = min(p['raw_document_id'] for p in by_time[at])
+            return by_time[at][0]['amount'], dict(observed_at=at, raw_document_id=raw, price_kind=LISTING_PRICE)
+    return None, None
 
 
 def latest(rows, fields):
@@ -133,8 +177,10 @@ def gold(product_key, observations, policy):
     if not scalars['display_name']: issues.append('NAME_MISSING_OR_CONFLICT')
     if not category_id: issues.append('CATEGORY_UNMAPPED_OR_CONFLICT')
     if not current_images: issues.append('IMAGE_UNAVAILABLE')
-    # Preserve price kinds. A comparison minimum is never promoted to a seller offer or regular price.
+    # Preserve price kinds. A comparison minimum is never promoted to a seller offer or regular price;
+    # it is the product's representative price (price_krw) with its kind and time in the lineage.
     prices = facts['price_observations']
+    price_krw, lineage['price_krw'] = listing_price(prices, max(r['collected_at'] for r in refs))
     attributes = list({digest({k:v for k,v in r.items() if k not in {'processed_at','processing_run_id'}}):r
         for r in facts['product_attributes']}.values())
     ready=bool(scalars['display_name'] and category_id)
@@ -142,7 +188,8 @@ def gold(product_key, observations, policy):
     if policy.get('gold',{}).get('require_comparison_link'):ready=ready and bool(comparison)
     return dict(product_key=product_key, source_code=refs[0]['source_code'], source_product_id=refs[0]['source_product_id'],
         **scalars, category_id=category_id, category_code=category['service_category_code'] if category else None,
-        comparison_url=comparison['source_url'] if comparison else None, images=sorted(current_images,key=lambda r:r['order']),
+        comparison_url=comparison['source_url'] if comparison else None, price_krw=price_krw,
+        images=sorted(current_images,key=lambda r:r['order']),
         attributes=attributes, offers=offers, price_observations=prices, links=facts['link_observations'],
         source_refs=sorted(refs,key=lambda r:r['observation_key']), lineage=lineage,
         first_collected_at=min(r['collected_at'] for r in refs),

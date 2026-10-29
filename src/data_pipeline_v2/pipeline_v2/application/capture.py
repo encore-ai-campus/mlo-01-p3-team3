@@ -2,7 +2,7 @@ from itertools import groupby
 import hashlib
 from ..domain.contracts import canonical, digest, seal, stamp, Invalid
 from ..adapters.files import read, write, immutable, locked, confined
-from ..domain.transform import related_policy, VERSION
+from ..domain.transform import related_policy, VERSION, GOLD_VERSION
 
 
 def bind(state, directory, scope):
@@ -50,7 +50,7 @@ def capture(state, source, scope_id, policy, limits):
                 value=seal(dict(references=pending));path=product_dir/(str(len(pages))+'.json')
                 immutable(path,value);pages.append(dict(path=path.relative_to(state.root).as_posix(),hash=value['content_hash']))
             product_policy=related_policy(policy,dependencies)
-            input_hash=digest(dict(references=identity.hexdigest(),policy=product_policy,engine_version=VERSION))
+            input_hash=digest(dict(references=identity.hexdigest(),policy=product_policy,engine_version=VERSION,gold_version=GOLD_VERSION))
             key=digest(dict(product_key=product,input_hash=input_hash))
             spec=seal(dict(job_id=key,product_key=product,input_hash=input_hash,observations=count,
                 reference_pages=pages,policy=product_policy,created_at=stamp()))
