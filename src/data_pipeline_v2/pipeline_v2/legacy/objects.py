@@ -92,6 +92,18 @@ class S3Objects:
             raise Conflict("OBJECT_CONTENT_CONFLICT")
         return True
 
+    def verify_stored(self, key, checksum, size):
+        """Prove an object uploaded earlier without its local bytes; never writes."""
+        if self.profile == 'garage_v241':
+            self._content_address(key, b'', checksum)
+        try:
+            found = self._exists(key, checksum, size)
+        except Conflict:
+            raise PipelineError("OBJECT_CONTENT_CONFLICT") from None
+        if not found:
+            raise PipelineError("OBJECT_NOT_STORED")
+        return False
+
     def ensure(self, key, source, checksum, size):
         data = source.read_bytes()
         if len(data) != size or hashlib.sha256(data).hexdigest() != checksum:
