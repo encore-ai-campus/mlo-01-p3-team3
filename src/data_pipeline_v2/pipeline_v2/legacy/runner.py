@@ -31,7 +31,7 @@ def ingest(snapshot_dir, settings, ledger: IngestionLedger, objects: ImageStore,
               "observations_reused": 0, "stages_reused": 0, "raw_reused": 0,
               "image_relations_reused": 0,
               "image_relations_available": 0, "image_relations_unavailable": 0,
-              "gallery_missing": 0, "failed": 0, "errors": [], "result": "running"}
+              "gallery_missing": 0, "object_conflicts": 0, "failed": 0, "errors": [], "result": "running"}
     audit_dir.mkdir(parents=True, exist_ok=True)
     report_path = audit_dir / "runs" / (run_id + ".json")
 

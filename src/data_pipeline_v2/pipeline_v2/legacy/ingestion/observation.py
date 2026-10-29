@@ -90,6 +90,8 @@ def process(row, *, snapshot_dir, settings, ledger: IngestionLedger, objects: Im
                     raise
                 except Exception as exc:
                     state["availability"] = "FAILED"
+                    # A different object at a content address is damage a re-download cannot repair.
+                    report["object_conflicts"] = report.get("object_conflicts", 0) + (error_code(exc) == "OBJECT_CONTENT_CONFLICT")
                     audit.write("image_errors/" + key + "-" + digest(slot) + ".json", {
                         "observation_key": key, "image_slot": slot, "error_code": error_code(exc)})
                 # Each slot is durable before moving on to another external write.

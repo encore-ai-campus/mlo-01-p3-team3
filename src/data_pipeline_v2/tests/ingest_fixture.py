@@ -70,5 +70,8 @@ def fixture(root, codes=("11", "12"), media=True, unavailable=False, gallery=Tru
     write_rows(export / "products.jsonl", normal_rows)
     write_rows(media_root / "products_with_local_images.jsonl", media_rows)
     atomic_json(export / "run_report.json", {"job_id": "fixed-collection-run", "execution_mode": "live", "result": "completed"})
+    # The collector's run identity and final checkpoint, as product_collector/checkpoint.py writes them.
+    atomic_json(export / "run_config.json", {"job_id": "fixed-collection-run", "storage": "jsonl-v1", "config": {}})
+    atomic_json(export / "checkpoint_state.json", {"job_id": "fixed-collection-run", "status": "completed"})
     atomic_json(media_root / "download_report.json", {"finished_at": "2026-10-15T12:03:00+09:00", "result": "partial" if unavailable else "completed"})
     return export, media_root / "products_with_local_images.jsonl" if media else None

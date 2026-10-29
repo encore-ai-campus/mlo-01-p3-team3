@@ -39,6 +39,62 @@ def open_live(settings, stack):
     return ledger, S3Objects.from_settings(settings, endpoint)
 
 
+def completed_run(export, media_manifest):
+    """Refuse a crawl run that did not finish. run_report.result alone is not enough: an interrupted
+    or failed attempt rewrites it, but an export taken mid-run may still carry an earlier value, so
+    the checkpoint state and job identity must agree too. The export directory must be the run
+    directory itself (checkpoint export()); a copy made elsewhere (--export-from) has no
+    run_config/checkpoint_state and needs --allow-incomplete, which never marks the run loaded.
+    A run whose image step ended partial is partial in both files and is refused like any other."""
+    def document(path, missing):
+        try:
+            value = read_json(path)
+        except (OSError, ValueError):
+            raise PipelineError(missing) from None
+        if not isinstance(value, dict):
+            raise PipelineError(missing)
+        return value
+    config = document(export / 'run_config.json', 'RUN_CONFIG_MISSING')
+    state = document(export / 'checkpoint_state.json', 'RUN_STATE_MISSING')
+    report = document(export / 'run_report.json', 'RUN_REPORT_MISSING')
+    if report.get('result') != 'completed' or state.get('status') != 'completed':
+        raise PipelineError('RUN_NOT_COMPLETED')
+    job = config.get('job_id')
+    if not isinstance(job, str) or not job or state.get('job_id') != job or report.get('job_id') != job:
+        raise PipelineError('RUN_JOB_MISMATCH')
+    if media_manifest is not None:
+        media = document(media_manifest.parent / 'download_report.json', 'MEDIA_REPORT_INCOMPLETE')
+        if not media.get('finished_at'):
+            raise PipelineError('MEDIA_REPORT_INCOMPLETE')
+    return job
+
+
+# Written next to snapshot.json by ingest-prepare. Not part of the sealed manifest (prepare stays
+# the v1 copy); it is bound to the snapshot by snapshot_id and only says whether the run check passed.
+RUN_CHECK = 'run_check.json'
+
+
+def run_checked(snapshot):
+    """Whether this snapshot was sealed from a run that passed completed_run (not --allow-incomplete)."""
+    try:
+        check, manifest = read_json(snapshot / RUN_CHECK), read_json(snapshot / 'snapshot.json')
+    except (OSError, ValueError):
+        return False
+    return (isinstance(check, dict) and check.get('completed') is True
+            and check.get('snapshot_id') == manifest.get('snapshot_id')
+            and check.get('job_id') == manifest.get('collection_run_id'))
+
+
+def loaded(report, mode, checked):
+    """Whether the crawl run may be marked loaded (and later pruned): the snapshot came from a
+    completed run, every observation reached its raw document, nothing failed, and no stored object
+    is damaged. Missing photos are allowed; the next crawl fetches them again as a new observation.
+    A rehearsal never counts."""
+    return (mode == 'ingest' and checked and report['result'] in {'completed', 'partial'} and report['failed'] == 0
+            and not report['errors'] and report['raw_confirmed'] == report['products']
+            and report.get('object_conflicts', 0) == 0)
+
+
 def main(argv, live=open_live):
     parser = argparse.ArgumentParser(description='크롤 export를 봉인 스냅샷으로 만들고 Mongo 원천으로 적재')
     commands = parser.add_subparsers(dest='command', required=True)
@@ -46,6 +102,8 @@ def main(argv, live=open_live):
     create.add_argument('--export-dir', type=Path, required=True)
     create.add_argument('--output', type=Path, required=True)
     create.add_argument('--media-manifest', type=Path)
+    create.add_argument('--allow-incomplete', action='store_true',
+                        help='수동 복구 전용: 완료되지 않은 수집 실행도 스냅샷으로 만든다')
     plan = commands.add_parser('ingest-plan', help='봉인 스냅샷 검증. 외부 연결·쓰기 없음')
     plan.add_argument('--snapshot', type=Path, required=True)
     for name in ('ingest-rehearse', 'ingest'):
@@ -59,8 +117,12 @@ def main(argv, live=open_live):
     args = parser.parse_args(argv)
     try:
         if args.command == 'ingest-prepare':
+            job = None if args.allow_incomplete else completed_run(args.export_dir, args.media_manifest)
             result = prepare(args.export_dir, args.output, args.media_manifest)
-            emit({'result': 'prepared', 'snapshot': str(args.output.resolve()), **result})
+            atomic_json(args.output / RUN_CHECK, {'schema_version': 1, 'snapshot_id': result['snapshot_id'],
+                                                  'job_id': job, 'completed': not args.allow_incomplete})
+            emit({'result': 'prepared', 'snapshot': str(args.output.resolve()), 'job_id': job,
+                  'incomplete_allowed': args.allow_incomplete, **result})
             return 0
         if args.command == 'ingest-plan':
             manifest = verify(args.snapshot)
@@ -98,7 +160,9 @@ def main(argv, live=open_live):
             from ..legacy.runner import ingest
             result = ingest(args.snapshot, settings, ledger, objects, state / 'audit',
                             progress=emit, repair_raw=args.repair_raw)
-            emit({'mode': mode, **result})
+            # target names the store written to, so a caller marks a run loaded only for the one it means.
+            emit({'mode': mode, 'target': settings.environment_id, 'target_fingerprint': settings.fingerprint,
+                  'loaded': loaded(result, mode, run_checked(args.snapshot)), **result})
             return 0 if result['result'] == 'completed' else 2
     except KeyboardInterrupt:
         emit({'result': 'interrupted'})

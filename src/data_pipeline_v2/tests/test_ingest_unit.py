@@ -207,7 +207,7 @@ class CliTests(Base):
         code, out = self.run_cli('ingest-plan', '--snapshot', str(sealed))
         self.assertEqual((code, out[-1]['verified_image_relations'], out[-1]['external_writes']), (0, 2, 0))
         code, out = self.run_cli('ingest-rehearse', '--snapshot', str(sealed), '--state-dir', str(self.root / 'rehearse'))
-        self.assertEqual((code, out[-1]['mode'], out[-1]['result']), (0, 'rehearse', 'completed'))
+        self.assertEqual((code, out[-1]['mode'], out[-1]['result'], out[-1]['loaded']), (0, 'rehearse', 'completed', False))
         config = self.root / 'target.json'
         atomic_json(config, {'environment_id': 'test', 'mongo_database': 'test', 'image_bucket': 'images'})
         opened = []
@@ -219,6 +219,8 @@ class CliTests(Base):
         code, out = self.run_cli('ingest', '--snapshot', str(sealed), '--state-dir', str(self.root / 'live'),
                                  '--config', str(config), live=live)
         self.assertEqual((code, out[-1]['mode'], out[-1]['result']), (0, 'ingest', 'completed'))
+        self.assertEqual((out[-1]['loaded'], out[-1]['target']), (True, 'test'))
+        self.assertEqual(out[-1]['snapshot_id'], read_json(sealed / 'snapshot.json')['snapshot_id'])
         self.assertEqual(opened, [Settings.load(config).fingerprint, 'preflight'])
         # The same state directory refuses another mode or target.
         code, out = self.run_cli('ingest-rehearse', '--snapshot', str(sealed), '--state-dir', str(self.root / 'live'))
@@ -237,6 +239,88 @@ class CliTests(Base):
         atomic_json(self.root / 'target.json', {'environment_id': 'test', 'mongo_database': 'test', 'image_bucket': 'images'})
         code, out = self.run_cli('ingest-preflight', '--config', str(self.root / 'target.json'), live=broken)
         self.assertEqual((code, out[-1]), (2, {'result': 'failed', 'error_code': 'RuntimeError'}))
+
+    def prepare_cli(self, name, change=None, *extra, media=True):
+        (self.root / name).mkdir()
+        source, manifest = fixture(self.root / name, codes=('11',))
+        if change:
+            change(source, manifest)
+        argv = ['ingest-prepare', '--export-dir', str(source), '--output', str(self.root / name / 'snap')]
+        return self.run_cli(*argv, *(['--media-manifest', str(manifest)] if media else []), *extra)
+
+    def test_prepare_refuses_a_run_that_did_not_finish(self):
+        def edit(file, **values):
+            def change(source, manifest):
+                path = (manifest.parent if file == 'download_report.json' else source) / file
+                atomic_json(path, {**read_json(path), **values})
+            return change
+        def remove(file):
+            return lambda source, manifest: ((manifest.parent if file == 'download_report.json' else source) / file).unlink()
+        cases = [('report', edit('run_report.json', result='interrupted'), 'RUN_NOT_COMPLETED'),
+                 ('quality', edit('run_report.json', result='quality_failed'), 'RUN_NOT_COMPLETED'),
+                 ('state', edit('checkpoint_state.json', status='failed'), 'RUN_NOT_COMPLETED'),
+                 ('job', edit('checkpoint_state.json', job_id='other-run'), 'RUN_JOB_MISMATCH'),
+                 ('rjob', edit('run_report.json', job_id='other-run'), 'RUN_JOB_MISMATCH'),
+                 ('config', remove('run_config.json'), 'RUN_CONFIG_MISSING'),
+                 ('nostate', remove('checkpoint_state.json'), 'RUN_STATE_MISSING'),
+                 ('active', edit('download_report.json', finished_at=None), 'MEDIA_REPORT_INCOMPLETE'),
+                 ('nomedia', remove('download_report.json'), 'MEDIA_REPORT_INCOMPLETE')]
+        for name, change, expected in cases:
+            code, out = self.prepare_cli(name, change)
+            self.assertEqual((name, code, out[-1].get('error_code')), (name, 2, expected))
+            self.assertFalse((self.root / name / 'snap').exists())
+        # Manual recovery may still seal an interrupted run, and says so.
+        code, out = self.prepare_cli('recover', edit('run_report.json', result='interrupted'), '--allow-incomplete')
+        self.assertEqual((code, out[-1]['result'], out[-1]['incomplete_allowed'], out[-1]['job_id']), (0, 'prepared', True, None))
+        code, out = self.prepare_cli('done')
+        self.assertEqual((code, out[-1]['job_id'], out[-1]['incomplete_allowed']), (0, 'fixed-collection-run', False))
+        # Without photos no download report is required.
+        code, out = self.prepare_cli('plain', remove('download_report.json'), media=False)
+        self.assertEqual((code, out[-1]['result']), (0, 'prepared'))
+
+    def test_loaded_needs_every_raw_and_no_damaged_object(self):
+        base = dict(result='partial', failed=0, errors=[], raw_confirmed=2, products=2, object_conflicts=0,
+                    image_relations_unavailable=3)
+        self.assertTrue(ingest_cli.loaded(base, 'ingest', True))
+        self.assertFalse(ingest_cli.loaded(base, 'rehearse', True))
+        self.assertFalse(ingest_cli.loaded(base, 'ingest', False))
+        for change in (dict(failed=1), dict(errors=['x']), dict(raw_confirmed=1), dict(object_conflicts=1),
+                       dict(result='failed')):
+            self.assertFalse(ingest_cli.loaded({**base, **change}, 'ingest', True), change)
+
+    def test_a_snapshot_sealed_with_allow_incomplete_is_never_loaded(self):
+        config = self.root / 'target.json'
+        atomic_json(config, {'environment_id': 'test', 'mongo_database': 'test', 'image_bucket': 'images'})
+        objects = FileObjects(self.root / 'objects')
+        objects.preflight = lambda: None
+        live = lambda settings, stack: (FileLedger(self.root / 'live-ledger', settings), objects)
+        def interrupted(source, manifest):
+            atomic_json(source / 'run_report.json', {**read_json(source / 'run_report.json'), 'result': 'interrupted'})
+        self.prepare_cli('recover', interrupted, '--allow-incomplete')
+        snap = self.root / 'recover' / 'snap'
+        code, out = self.run_cli('ingest', '--snapshot', str(snap), '--state-dir', str(self.root / 'live1'),
+                                 '--config', str(config), live=live)
+        self.assertEqual((code, out[-1]['result'], out[-1]['loaded']), (0, 'completed', False))
+        self.assertFalse(ingest_cli.run_checked(snap))
+        self.prepare_cli('done')
+        self.assertTrue(ingest_cli.run_checked(self.root / 'done' / 'snap'))
+        # A check copied from another snapshot does not vouch for this one.
+        atomic_json(snap / ingest_cli.RUN_CHECK, read_json(self.root / 'done' / 'snap' / ingest_cli.RUN_CHECK))
+        self.assertEqual(read_json(snap / 'snapshot.json')['snapshot_id'] == read_json(self.root / 'done' / 'snap' / 'snapshot.json')['snapshot_id'],
+                         ingest_cli.run_checked(snap))
+
+    def test_a_damaged_stored_object_is_counted_and_blocks_loaded(self):
+        sealed = self.seal('a')
+        key = next(rows(sealed / 'observations.jsonl'))['images'][0]['object_key']
+        target = self.root / 'objects' / key
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b'other bytes')
+        result = self.ingest_with(sealed, FileObjects(self.root / 'objects'))
+        self.assertEqual((result['object_conflicts'], ingest_cli.loaded(result, 'ingest', True)), (2, False))
+        target.unlink()
+        result = self.ingest_with(sealed, FileObjects(self.root / 'objects'), audit='audit2')
+        # A missing object only fails the slot; the run is still loaded and the photo comes again later.
+        self.assertEqual((result['object_conflicts'], result['result'], ingest_cli.loaded(result, 'ingest', True)), (0, 'partial', True))
 
     def test_main_cli_routes_ingest_commands(self):
         from pipeline_v2.interfaces import cli
