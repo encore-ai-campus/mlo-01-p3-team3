@@ -322,6 +322,38 @@ class CliTests(Base):
         # A missing object only fails the slot; the run is still loaded and the photo comes again later.
         self.assertEqual((result['object_conflicts'], result['result'], ingest_cli.loaded(result, 'ingest', True)), (0, 'partial', True))
 
+    def test_a_loaded_ingest_queues_its_keys_for_the_publish_tick_once(self):
+        config = self.root / 'target.json'
+        atomic_json(config, {'environment_id': 'test', 'mongo_database': 'test', 'image_bucket': 'images'})
+        objects = FileObjects(self.root / 'objects')
+        objects.preflight = lambda: None
+        live = lambda settings, stack: (FileLedger(self.root / 'live-ledger', settings), objects)
+        self.prepare_cli('done')
+        snap, state = self.root / 'done' / 'snap', self.root / 'live'
+        sid = read_json(snap / 'snapshot.json')['snapshot_id']
+        code, out = self.run_cli('ingest', '--snapshot', str(snap), '--state-dir', str(state), '--config', str(config), live=live)
+        self.assertEqual((code, out[-1]['loaded']), (0, True))
+        record = read_json(state / 'loaded' / (sid + '.json'))
+        keys = (state / 'loaded' / (sid + '.keys.json')).read_bytes()
+        expected = sorted([str(r['raw']['product_id']), r['observation_key']] for r in rows(snap / 'observations.jsonl'))
+        self.assertEqual(json.loads(keys), expected)
+        self.assertEqual((record['snapshot_id'], record['target'], record['keys'], record['products']),
+                         (sid, 'test', len(expected), out[-1]['products']))
+        self.assertEqual(record['keys_sha256'], hashlib.sha256(keys).hexdigest())
+        # Ingesting the same snapshot again keeps the first record (its place in the queue).
+        code, out = self.run_cli('ingest', '--snapshot', str(snap), '--state-dir', str(state), '--config', str(config), live=live)
+        self.assertEqual((code, out[-1]['loaded']), (0, True))
+        self.assertEqual(read_json(state / 'loaded' / (sid + '.json')), record)
+        # A rehearsal or a run sealed with --allow-incomplete is never queued.
+        self.run_cli('ingest-rehearse', '--snapshot', str(snap), '--state-dir', str(self.root / 'rehearse'))
+        self.assertFalse((self.root / 'rehearse' / 'loaded').exists())
+        def interrupted(source, manifest):
+            atomic_json(source / 'run_report.json', {**read_json(source / 'run_report.json'), 'result': 'interrupted'})
+        self.prepare_cli('recover', interrupted, '--allow-incomplete')
+        self.run_cli('ingest', '--snapshot', str(self.root / 'recover' / 'snap'), '--state-dir', str(self.root / 'live2'),
+                     '--config', str(config), live=live)
+        self.assertFalse((self.root / 'live2' / 'loaded').exists())
+
     def test_main_cli_routes_ingest_commands(self):
         from pipeline_v2.interfaces import cli
         (self.root / 'x').mkdir()

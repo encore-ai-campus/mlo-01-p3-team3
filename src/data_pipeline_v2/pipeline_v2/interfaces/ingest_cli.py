@@ -5,13 +5,15 @@ Settings keep kafka_topic only because it is part of the target fingerprint stor
 ledger row, so rows registered by the v1 ingest stay resumable."""
 import argparse
 from contextlib import ExitStack, contextmanager
+import hashlib
 import os
 from pathlib import Path
 
 from ..legacy.config import Settings
 from ..legacy.console import emit
+from ..legacy.contracts import canonical
 from ..legacy.errors import PipelineError
-from ..legacy.files import atomic_json, lock, read_json
+from ..legacy.files import atomic_bytes, atomic_json, lock, read_json, rows
 from ..legacy.snapshot import prepare, verify
 
 COMMANDS = {'ingest-prepare', 'ingest-plan', 'ingest-rehearse', 'ingest-preflight', 'ingest'}
@@ -127,6 +129,41 @@ def loaded(report, mode, checked):
             and report.get('object_conflicts', 0) == 0)
 
 
+# <state>/loaded/<snapshot_id>.json: one per snapshot whose ingest was loaded (never for a rehearsal or a
+# run sealed with --allow-incomplete). The publish tick on the master reads these as its queue, in
+# (finished_at, snapshot_id) order. The observations to publish are listed in <snapshot_id>.keys.json
+# ([source_product_id, observation_key] pairs from the sealed rows), not looked up by input_snapshot_id:
+# a run sealed again reuses its registered observations, which keep the first snapshot's id.
+LOADED_DIR = 'loaded'
+
+
+def record_loaded(state, snapshot, final):
+    """Written before the result line, so a caller that saw loaded=true always finds the record. The
+    keys file goes first and the record last (the record is what the tick reads). The first record is
+    kept: a repeated ingest of the same snapshot must not move it behind later ones."""
+    snapshot = Path(snapshot)
+    manifest = read_json(snapshot / 'snapshot.json')
+    if manifest.get('snapshot_id') != final['snapshot_id']:
+        raise PipelineError('LOADED_SNAPSHOT_MISMATCH')
+    folder = state / LOADED_DIR
+    path = folder / (final['snapshot_id'] + '.json')
+    pairs = sorted([str(row['raw']['product_id']), row['observation_key']] for row in rows(snapshot / 'observations.jsonl'))
+    if len(pairs) != final['products'] or len({key for _, key in pairs}) != len(pairs):
+        raise PipelineError('LOADED_KEYS_MISMATCH')
+    keys = canonical(pairs).encode()
+    # Two ingests of one snapshot finishing together must not both pass the check.
+    with lock(state / 'loaded.lock'):
+        if path.exists():
+            return
+        atomic_bytes(folder / (final['snapshot_id'] + '.keys.json'), keys)
+        atomic_json(path, {
+            'schema_version': 1, 'snapshot_id': final['snapshot_id'],
+            'collection_run_id': manifest.get('collection_run_id'), 'target': final['target'],
+            'target_fingerprint': final['target_fingerprint'], 'products': final['products'],
+            'keys': len(pairs), 'keys_sha256': hashlib.sha256(keys).hexdigest(),
+            'ingestion_run_id': final['ingestion_run_id'], 'finished_at': final['finished_at']})
+
+
 def main(argv, live=open_live):
     parser = argparse.ArgumentParser(description='크롤 export를 봉인 스냅샷으로 만들고 Mongo 원천으로 적재')
     commands = parser.add_subparsers(dest='command', required=True)
@@ -190,8 +227,11 @@ def main(argv, live=open_live):
             result = ingest(args.snapshot, settings, ledger, objects, state / 'audit',
                             progress=emit, repair_raw=args.repair_raw)
             # target names the store written to, so a caller marks a run loaded only for the one it means.
-            emit({'mode': mode, 'target': settings.environment_id, 'target_fingerprint': settings.fingerprint,
-                  'loaded': loaded(result, mode, run_checked(args.snapshot)), **result})
+            final = {'mode': mode, 'target': settings.environment_id, 'target_fingerprint': settings.fingerprint,
+                     'loaded': loaded(result, mode, run_checked(args.snapshot)), **result}
+            if final['loaded']:
+                record_loaded(state, args.snapshot, final)
+            emit(final)
             return 0 if result['result'] == 'completed' else 2
     except KeyboardInterrupt:
         emit({'result': 'interrupted'})
