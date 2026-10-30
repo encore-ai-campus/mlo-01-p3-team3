@@ -1,0 +1,10 @@
+{
+  "environment_id": "pj3-danawa",
+  "mongo_database": "pj3_products_raw",
+  "image_bucket": "pj3-data",
+  "handoff_bucket": "pj3-data",
+  "kafka_topic": "product.raw.collected",
+  "mongo_replica_set": "rs-products",
+  "s3_profile": "garage_v241",
+  "s3_credentials_file_env": "PIPELINE_S3_CREDENTIALS_FILE"
+}

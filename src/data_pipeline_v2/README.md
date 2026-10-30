@@ -113,7 +113,7 @@ NiFi 연결 계약은 [NiFi 기동 계약](docs/nifi-contract.md)에 있다.
 
 ## 수집 실행 인계 (수집 VM → Master 적재)
 
-크롤러가 완료된 실행에 대해 `<runs>/handoff/<job_id>.json`(schema_version 1)을 남기면, 수집 VM의 NiFi 60분 TIMER가 `run_pipeline.py ingest-handoff --config handoff.json`을 한 번 실행한다. 상시 프로세스는 없다. 설정 예시는 `config/handoff.server.example.json`이다.
+크롤러가 완료된 실행에 대해 `<runs>/handoff/<job_id>.json`(schema_version 1)을 남기면, 수집 VM의 NiFi 60분 TIMER가 `run_pipeline.py ingest-handoff --config handoff.json`을 한 번 실행한다. 상시 프로세스는 없다. 서버 설정은 `config/handoff.server.example.json`(nifi-01의 `/etc/pj3/handoff/handoff.json`)이다. 전송과 원격 적재는 `/etc/pj3/handoff/ssh.conf`의 `pj3-ingest-master` 별칭으로 Master의 `pj3-ingest` 계정에 접속한다. 이 계정은 강제 명령으로 `rsync --server ... snapshots/<id>/` 수신과 `ingest <id>` 두 형태만 허용한다. Master 쪽 적재 대상 설정은 `config/ingest.server.example.json`이다. 이 값의 지문은 v1 bulk raw-ingest가 `pj3_products_raw`에 등록한 `target:pj3-danawa`와 같다. 계정·키·강제 명령 설치 스크립트는 저장소 밖에서 관리한다.
 
 1. `<runs>/handoff/.handoff.lock`을 비차단으로 잡는다. 이미 잡혀 있으면 `busy`로 끝난다.
 2. 인계 파일을 이름 순으로 보고 `<job_id>.claimed`를 O_EXCL로 만든다(pid, host, started_at, heartbeat, phase). 한 번에 `max_jobs`(기본 1)개만 처리한다.
