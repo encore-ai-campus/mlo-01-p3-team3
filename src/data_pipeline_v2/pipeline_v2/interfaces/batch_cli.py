@@ -114,6 +114,16 @@ def process_memory():
     return out
 
 
+def release_free_heap():
+    """Give the glibc heap held free back to the OS (malloc_trim). A resident worker otherwise kept
+    ~400 MB of freed batch memory (2026-10-30 memtrace, 12 batches of 1000). No-op off glibc."""
+    try:
+        import ctypes
+        ctypes.CDLL('libc.so.6').malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
 class MemoryTrace:
     """Opt-in diagnosis (PIPELINE_V2_MEMORY_TRACE=<jsonl>): after each served request one line with
     the process memory and the Python allocation sites that grew most since the first request.
@@ -217,6 +227,7 @@ def serve(args, parser, runner, outbox):
         write(answers/request.name,dict(request=request.stem,wall_ms=round((time.monotonic()-started)*1000,1),result=result))
         request.unlink()
         served += 1
+        release_free_heap()
         if trace:
             try:
                 trace.record(served,command)

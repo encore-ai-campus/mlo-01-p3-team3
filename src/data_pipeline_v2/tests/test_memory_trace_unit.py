@@ -94,6 +94,38 @@ class MemoryTraceTest(unittest.TestCase):
                         tracemalloc.stop()
             self.assertEqual(result,dict(status='STOPPED',served=2))
 
+    def test_serve_releases_free_heap_after_each_request(self):
+        from pipeline_v2.adapters.files import write
+        from pipeline_v2.interfaces import batch_cli
+        runner = SimpleNamespace(processor=SimpleNamespace(),timing=SimpleNamespace(flush=lambda:None),
+            status=lambda job:dict(status='QUEUED',job_id=job))
+        parser = batch_cli.build_parser()
+        with tempfile.TemporaryDirectory() as root:
+            spool = Path(root)/'spool'
+            args = parser.parse_args(['--config','unused.json','batch-serve','--spool',str(spool),'--poll-seconds','0.01'])
+            with mock.patch.object(batch_cli,'release_free_heap') as release, mock.patch.dict(os.environ,{}):
+                os.environ.pop('PIPELINE_V2_MEMORY_TRACE',None)
+                result = {}
+                worker = threading.Thread(target=lambda:result.update(batch_cli.serve(args,parser,runner,None)))
+                worker.start()
+                try:
+                    for name in ('0','1'):
+                        write(spool/'inbox'/f'{name}.json',dict(argv=['batch-status','--job','j'+name]))
+                        for _ in range(500):
+                            if (spool/'outbox'/f'{name}.json').exists():
+                                break
+                            threading.Event().wait(0.01)
+                finally:
+                    (spool/'stop').write_text('')
+                    worker.join(30)
+            self.assertEqual(result,dict(status='STOPPED',served=2))
+            self.assertEqual(release.call_count,2)
+
+    def test_release_free_heap_is_a_no_op_without_glibc(self):
+        from pipeline_v2.interfaces.batch_cli import release_free_heap
+        with mock.patch('ctypes.CDLL',side_effect=OSError('no libc')):
+            release_free_heap()
+
 
 if __name__ == '__main__':
     unittest.main()
