@@ -139,6 +139,21 @@ class DirectMySQL(MySQL):
         self._invalidate(table,key)
         return super().update(table,key,values)
 
+    def retire_images(self,product_id,keep,at):
+        """Deactivate the product's other active rows of the slots in `keep` ({slot: current row id}).
+        Every crawl links a new row per slot (its key holds the raw document), so without this the
+        earlier crawls' rows of the same slot stayed active. One UPDATE per product."""
+        if not keep:
+            return 0
+        pending = getattr(self,'_pending',None) or {}
+        if pending.get('product_images') or any(t == 'product_images' for t,_,_ in getattr(self,'_deferred',None) or []):
+            self.flush()
+        self._invalidate('product_images',dict(product_id=product_id))
+        slots = sorted(keep)
+        marks = ','.join('%s' for _ in slots)
+        return self.execute('UPDATE `product_images` SET `active`=0,`updated_at`=%s WHERE `product_id`=%s AND `active`=1'
+            ' AND `image_variant` IN ('+marks+') AND `id` NOT IN ('+marks+')',(at,product_id,*slots,*(keep[s] for s in slots)))
+
     def identity(self,table,key,values):
         cache = getattr(self,'_read_cache',None)
         if cache is not None and cache.get((table,canonical(key),True),False) is None:

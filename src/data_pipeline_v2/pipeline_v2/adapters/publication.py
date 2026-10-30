@@ -366,7 +366,7 @@ class MySQLPublisher:
         else:
             product,created=db.identity('products',dict(product_key=group['product_key']),dict(values,source_code=group['source_code'],
                 source_product_id=group['source_product_id'],created_at=at))
-        images=[]
+        images,current=[],{}
         with self._stage('mysql.asset_and_image_links',getattr(self,'_active_scope','sql-projection'),key):
           for image in group['images']:
             asset,_=db.identity('assets',dict(bucket=image['bucket'],object_key=image['object_key']),dict(owner_id=None,
@@ -385,6 +385,9 @@ class MySQLPublisher:
             if linked['asset_id']!=asset['id']:raise Invalid('IMAGE_ASSET_CONFLICT')
             if not linked['active']:db.update('product_images',dict(id=linked['id']),dict(active=True,updated_at=at))
             if image['image_slot']=='representative':images.append(linked['id'])
+            current[image['image_slot']]=linked['id']
+          # Earlier crawls' rows of these slots are superseded; a slot Gold could not decide keeps its rows.
+          if not created and current and hasattr(db,'retire_images'):db.retire_images(product['id'],current,at)
         if len(images)>1:raise Invalid('REPRESENTATIVE_IMAGE_CONFLICT')
         if images:db.update('products',dict(id=product['id']),dict(representative_image_id=images[0]))
         if retracted:
