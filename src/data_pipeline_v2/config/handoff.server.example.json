@@ -1,0 +1,11 @@
+{
+  "runs_root": "/var/lib/pj3/danawa-collector/runs",
+  "work_dir": "/var/lib/pj3/danawa-collector/handoff-work",
+  "transfer": ["rsync", "-a", "--delete", "-e", "ssh -i /etc/pj3/handoff/id_ed25519 -o BatchMode=yes", "{snapshot}/", "pj3-ingest@spark-master:snapshots/{snapshot_id}/"],
+  "remote_ingest": ["ssh", "-i", "/etc/pj3/handoff/id_ed25519", "-o", "BatchMode=yes", "pj3-ingest@spark-master", "ingest {snapshot_id}"],
+  "production_environments": ["replace-with-production-environment-id"],
+  "max_jobs": 1,
+  "max_attempts": 3,
+  "stale_hours": 6,
+  "timeout_seconds": 21600
+}

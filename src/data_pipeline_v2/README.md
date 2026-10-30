@@ -111,6 +111,20 @@ python -B src/data_pipeline_v2/run_pipeline.py --config $cfg batch-work --job JO
 
 NiFi 연결 계약은 [NiFi 기동 계약](docs/nifi-contract.md)에 있다.
 
+## 수집 실행 인계 (수집 VM → Master 적재)
+
+크롤러가 완료된 실행에 대해 `<runs>/handoff/<job_id>.json`(schema_version 1)을 남기면, 수집 VM의 NiFi 60분 TIMER가 `run_pipeline.py ingest-handoff --config handoff.json`을 한 번 실행한다. 상시 프로세스는 없다. 설정 예시는 `config/handoff.server.example.json`이다.
+
+1. `<runs>/handoff/.handoff.lock`을 비차단으로 잡는다. 이미 잡혀 있으면 `busy`로 끝난다.
+2. 인계 파일을 이름 순으로 보고 `<job_id>.claimed`를 O_EXCL로 만든다(pid, host, started_at, heartbeat, phase). 한 번에 `max_jobs`(기본 1)개만 처리한다.
+3. `ingest-prepare`와 같은 경로로 실행 폴더를 봉인한다. 시작 검사부터 봉인까지 실행 폴더의 `writer.lock`과 사진 폴더의 `.image-download.lock`을 크롤러와 같은 방식(바이트 0, flock/msvcrt, 비차단)으로 쥔다. 다른 소유자가 있으면 `WAIT_LOCKED`로 다음 tick을 기다리며 시도 횟수에 넣지 않는다.
+4. `transfer` 명령으로 snapshot을 Master에 보내고, `remote_ingest` 명령의 출력에서 `ingest` 결과 줄을 읽는다. Master 쪽 강제 명령은 받은 snapshot에 `ingest-plan`과 `ingest`를 차례로 실행해 그 JSON 줄을 출력해야 한다. 명령은 셸을 거치지 않으며 `{snapshot}`, `{snapshot_id}`, `{job_id}`만 채운다.
+5. 결과의 `loaded`가 참이고 `target`이 `production_environments`에 있으면 `<run_dir>/pipeline_loaded.json`을 원자적으로 쓴다. 그다음 인계 파일, `.claimed`, `.failed`, 로컬 snapshot을 지운다.
+
+`pipeline_loaded.json` 형식: `schema_version`(1), `job_id`, `snapshot_id`, `inputs`(봉인한 원본 파일 이름별 sha256), `ingestion_run_id`, `target`(`"production"` 고정), `environment_id`, `loaded_at`, `result`, `products`, `raw_confirmed`, `failed`, `image_relations_unavailable`, `gallery_missing`. 크롤러 prune은 이 파일과 `target=="production"`을 원본 삭제 허가로 쓴다. 표시는 실행 잠금을 다시 잡고 원본이 봉인 때와 같은지 확인한 뒤에만 쓰며, 다르면 `RUN_CHANGED_AFTER_SEAL`로 실패한다. 표시 뒤 원본을 바꾸는 크롤러 경로(이미지 재시도 등)는 잠금 안에서 표시를 지우거나, prune이 잠금 안에서 `inputs`와 현재 원본을 대조해야 한다.
+
+실패와 재시도: 실패하면 인계 파일을 남기고 `<job_id>.failed`에 시도 횟수와 최근 오류(최대 10개)를 기록한 뒤 `.claimed`를 지운다. 다음 tick이 `max_attempts`(기본 3)까지 다시 시도하고, 넘으면 `EXHAUSTED`로 보고하며 더 보내지 않는다. 원인을 고친 뒤 `.failed`를 지우면 다시 시도한다. 죽은 tick이 남긴 `.claimed`(같은 호스트에서 pid가 없음, 다른 호스트면 heartbeat가 `stale_hours`보다 오래됨)는 실패 1회로 세고 다시 집는다. 다시 실행해도 안전하다. snapshot_id는 실행 내용으로 정해지고 적재는 observation_key로 접힌다. 이미 `pipeline_loaded.json`이 같은 job_id와 현재 원본의 `inputs`로 있으면 정리만 한다(`ALREADY_LOADED`). 원본이 표시 뒤 바뀐 채 다시 인계되면 표시를 지우고 다시 봉인·적재한다.
+
 ## 로컬 검증
 
 ```powershell

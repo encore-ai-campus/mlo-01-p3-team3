@@ -182,12 +182,14 @@ def _validate(raw, normal, media):
             raise PipelineError("MEDIA_OBSERVATION_MISMATCH")
 
 
-def prepare(export, destination, media_manifest=None):
+def prepare(export, destination, media_manifest=None, writer_held=False):
+    """writer_held: the caller already owns the collector's writer.lock (ingest_cli run_locks), so
+    the check-only probe below, which would collide with that held lock, is skipped."""
     export, destination = Path(export).resolve(), Path(destination).resolve()
     media_manifest = Path(media_manifest).resolve() if media_manifest else None
     if destination.exists() or destination.is_relative_to(export) or export.is_relative_to(destination):
         raise PipelineError("SNAPSHOT_DESTINATION_NOT_SEPARATE")
-    for base in [export, *list(export.parents)[:2]]:
+    for base in [] if writer_held else [export, *list(export.parents)[:2]]:
         writer = base / "writer.lock"
         if writer.is_file():
             with lock(writer, existing=True):

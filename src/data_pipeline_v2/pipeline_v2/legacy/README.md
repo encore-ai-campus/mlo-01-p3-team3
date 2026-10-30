@@ -21,6 +21,7 @@ v2가 쓰는 v1 모듈의 복사본이다. v1(`src/data_pipeline`)은 v2 착수 
   - 적재는 스냅샷에 파일이 없으면 `objects.verify_stored`로 객체 전체 sha256을 읽어 확인한다(쓰기 없음). 없으면 `OBJECT_NOT_STORED`, 다르면 `OBJECT_CONTENT_CONFLICT`로 그 slot을 FAILED로 두고 `image_errors`에 남긴다. `ports.ImageStore`·`local.FileObjects`에도 같은 메서드를 추가했다.
 - 같은 입력의 스냅샷 행(원천 문서·`observation_key`·이미지 projection)은 v1 `prepare`와 바이트가 같다(`tests/test_ingest_unit.py`).
 - **손상 객체 집계**: 적재 보고에 `object_conflicts`(이번 적재에서 `OBJECT_CONTENT_CONFLICT`로 FAILED가 된 slot 수)를 더했다. `ingest_cli`는 이 값이 0이어야 `loaded`를 참으로 낸다. 같은 키의 객체가 손상된 경우는 다시 내려받아도 고쳐지지 않으므로 운영자 확인 전까지 수집 실행을 적재 완료로 표시하지 않는다.
+- **실행 소유(writer.lock)**: `snapshot.prepare`에 `writer_held` 인자를 더했다. `ingest_cli.prepare_run`이 수집기의 `writer.lock`과 사진 폴더의 `.image-download.lock`을 완료 검사부터 봉인까지 쥐고 부르므로, 같은 잠금을 다시 확인만 하던 v1의 검사(잡자마자 놓음)는 이때 건너뛴다. 이 인자 없이 부르면 v1과 같다.
 
 ## Silver 변경
 

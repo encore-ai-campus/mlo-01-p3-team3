@@ -4,7 +4,7 @@ No event is published: v2 batches read raw_products and image state from Mongo t
 Settings keep kafka_topic only because it is part of the target fingerprint stored on every
 ledger row, so rows registered by the v1 ingest stay resumable."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 
@@ -69,6 +69,38 @@ def completed_run(export, media_manifest):
     return job
 
 
+@contextmanager
+def run_locks(export, media_manifest):
+    """Own the crawl run from the completion check until the snapshot is sealed: the collector's
+    writer.lock (the first one found in the export directory or its two parents, as prepare looks,
+    else the export directory's) and, with photos, the image step's <media>/.image-download.lock.
+    Both are taken non-blocking exactly as the collector takes them (byte 0, flock or msvcrt), so
+    a run still collecting, an image step, a prune or a second prepare is refused, not waited for."""
+    export = Path(export).resolve()
+    writer = next((b / 'writer.lock' for b in [export, *list(export.parents)[:2]] if (b / 'writer.lock').is_file()),
+                  export / 'writer.lock')
+    paths = [writer] + ([Path(media_manifest).resolve().parent / '.image-download.lock'] if media_manifest else [])
+    with ExitStack() as stack:
+        for path in paths:
+            try:
+                stack.enter_context(lock(path))
+            except PipelineError:
+                raise PipelineError('RUN_LOCKED') from None
+            except OSError:
+                raise PipelineError('RUN_LOCK_UNAVAILABLE') from None
+        yield
+
+
+def prepare_run(export, output, media_manifest=None, allow_incomplete=False):
+    """Check and seal one crawl run while holding its locks. Returns (job_id or None, prepare result)."""
+    with run_locks(export, media_manifest):
+        job = None if allow_incomplete else completed_run(export, media_manifest)
+        result = prepare(export, output, media_manifest, writer_held=True)
+        atomic_json(Path(output) / RUN_CHECK, {'schema_version': 1, 'snapshot_id': result['snapshot_id'],
+                                               'job_id': job, 'completed': not allow_incomplete})
+    return job, result
+
+
 # Written next to snapshot.json by ingest-prepare. Not part of the sealed manifest (prepare stays
 # the v1 copy); it is bound to the snapshot by snapshot_id and only says whether the run check passed.
 RUN_CHECK = 'run_check.json'
@@ -117,10 +149,7 @@ def main(argv, live=open_live):
     args = parser.parse_args(argv)
     try:
         if args.command == 'ingest-prepare':
-            job = None if args.allow_incomplete else completed_run(args.export_dir, args.media_manifest)
-            result = prepare(args.export_dir, args.output, args.media_manifest)
-            atomic_json(args.output / RUN_CHECK, {'schema_version': 1, 'snapshot_id': result['snapshot_id'],
-                                                  'job_id': job, 'completed': not args.allow_incomplete})
+            job, result = prepare_run(args.export_dir, args.output, args.media_manifest, args.allow_incomplete)
             emit({'result': 'prepared', 'snapshot': str(args.output.resolve()), 'job_id': job,
                   'incomplete_allowed': args.allow_incomplete, **result})
             return 0

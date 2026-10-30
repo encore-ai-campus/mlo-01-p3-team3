@@ -15,6 +15,9 @@ def main(argv=None):
     from .ingest_cli import COMMANDS as INGEST, main as ingest_main
     if arguments and arguments[0] in INGEST:
         return ingest_main(arguments)
+    from .handoff_cli import COMMANDS as HANDOFF, main as handoff_main
+    if arguments and arguments[0] in HANDOFF:
+        return handoff_main(arguments)
     if any(value in COMMANDS for value in arguments):
         return batch_main(arguments)
     parser=argparse.ArgumentParser(description='새 데이터 파이프라인: 범위 고정·정제·직접 게시·복구')
