@@ -125,6 +125,8 @@ NiFi 연결 계약은 [NiFi 기동 계약](docs/nifi-contract.md)에 있다.
 
 실패와 재시도: 실패하면 인계 파일을 남기고 `<job_id>.failed`에 시도 횟수와 최근 오류(최대 10개)를 기록한 뒤 `.claimed`를 지운다. 다음 tick이 `max_attempts`(기본 3)까지 다시 시도하고, 넘으면 `EXHAUSTED`로 보고하며 더 보내지 않는다. 원인을 고친 뒤 `.failed`를 지우면 다시 시도한다. 죽은 tick이 남긴 `.claimed`(같은 호스트에서 pid가 없음, 다른 호스트면 heartbeat가 `stale_hours`보다 오래됨)는 실패 1회로 세고 다시 집는다. 다시 실행해도 안전하다. snapshot_id는 실행 내용으로 정해지고 적재는 observation_key로 접힌다. 이미 `pipeline_loaded.json`이 같은 job_id와 현재 원본의 `inputs`로 있으면 정리만 한다(`ALREADY_LOADED`). 원본이 표시 뒤 바뀐 채 다시 인계되면 표시를 지우고 다시 봉인·적재한다.
 
+수집기 설치와 v1 제어 파일에서 정책 4 실행기로의 전환·되돌리기 절차는 [deploy/collector/README.md](deploy/collector/README.md)에 있다.
+
 ## 로컬 검증
 
 ```powershell
