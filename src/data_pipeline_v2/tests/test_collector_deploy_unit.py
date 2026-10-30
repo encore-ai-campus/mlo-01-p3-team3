@@ -121,6 +121,10 @@ class Base(unittest.TestCase):
         return caught.exception.args[0]
 
     def install(self, prefix='commerce_crawler', members=None):
+        template = self.paths.config / 'danawa_pagination.local.json'
+        if not template.exists() and (cd.read(self.paths.control) or {}).get('pagination_template') is None:
+            template.parent.mkdir(parents=True, exist_ok=True)
+            template.write_text('{}')
         sha = archive(self.paths.archive, members or release_members(prefix))
         return self.deploy.install(sha, 'abc1234', prefix=prefix, handoff_since='2026-10-30T00:00:00+00:00')
 
@@ -130,6 +134,7 @@ class Base(unittest.TestCase):
                        output=str(self.paths.root / 'runs'), workers=4, listing_interval=0, interval=2)
         cd.write_json(self.paths.control, control)
         cd.atomic_write(self.paths.launcher, V1_LAUNCHER, 0o755)
+        (self.paths.config / 'p.json').write_text('{}')
         return control
 
     def staged_v1(self):
@@ -205,6 +210,22 @@ class InstallTests(Base):
         self.assertEqual(self.paths.launcher.read_bytes(), V2_LAUNCHER)
         self.assertIn('--check', self.launcher.calls[-1])
         self.assertFalse(list(self.paths.launcher.parent.glob('.*.tmp')))
+
+    def test_categories_point_to_the_new_release_on_install_and_swap(self):
+        self.install()
+        sha = archive(self.paths.archive, {**release_members(), 'commerce_crawler/README.md': b'next'})
+        self.deploy.install(sha, 'def5678')
+        expected = self.paths.releases / sha / 'commerce_crawler' / 'config' / 'danawa_categories_71.json'
+        self.assertEqual(Path(cd.read(self.paths.control)['categories']), expected)
+
+    def test_a_missing_pagination_template_refuses_before_any_file_is_written(self):
+        archive(self.paths.archive, release_members())
+        sha = hashlib.sha256(self.paths.archive.read_bytes()).hexdigest()
+        self.assertEqual(self.refused(lambda: self.deploy.install(sha, 'c')), 'PAGINATION_TEMPLATE_MISSING')
+        self.assertFalse(self.paths.releases.exists())
+        self.assertFalse(self.paths.root.exists())
+        self.assertFalse(self.paths.launcher.exists())
+        self.assertEqual(self.launcher.calls, [])
 
     def test_reinstall_keeps_operator_values_and_moves_install_paths(self):
         self.install()
@@ -360,6 +381,18 @@ class TransitionTests(Base):
         self.assertEqual(cd.read(self.paths.control), cd.read(self.paths.next_control))
         self.assertEqual(cd.read(self.paths.old_control), v1)
         self.assertEqual(self.paths.old_launcher.read_bytes(), V1_LAUNCHER)
+
+    def test_swap_refuses_a_missing_pagination_template_and_changes_nothing(self):
+        v1 = self.staged_v1()
+        staged = cd.read(self.paths.next_control)
+        self.assertEqual(Path(staged['categories']).parts[-3:], ('commerce_crawler', 'config', 'danawa_categories_71.json'))
+        self.assertTrue(Path(staged['categories']).is_relative_to(self.paths.releases))
+        self.deploy.hold()
+        (self.paths.config / 'p.json').unlink()
+        self.assertEqual(self.refused(self.deploy.swap), 'PAGINATION_TEMPLATE_MISSING')
+        self.assertEqual(cd.read(self.paths.control), v1)
+        self.assertEqual(self.paths.launcher.read_bytes(), V1_LAUNCHER)
+        self.assertFalse(self.paths.old_control.exists())
 
     def test_swap_without_staged_files_is_refused(self):
         self.write_v1()

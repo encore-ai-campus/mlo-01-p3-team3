@@ -27,6 +27,8 @@ v1과 다른 점: 아카이브 최상위 폴더가 `commerce_crawler/`(기본값
 
 ## 전환 절차 (v1 → v2)
 
+먼저 손으로 할 일: 페이지네이션 템플릿(`config/danawa_pagination.local.json`, v1에서 이어받는 경우 v1 제어 파일의 `pagination_template` 경로)은 릴리스에 들어 있지 않다. 기존 호스트에서 복사하거나 운영자가 브라우저에서 캡처해 `pj3-nifi` 소유 0600으로 둔다. 없으면 `install`과 `swap`은 아무 파일도 쓰지 않고 `PAGINATION_TEMPLATE_MISSING`으로 멈춘다.
+
 제어 노드에서 `ansible pj3-nifi -b -m script -a "collector_deploy.py <명령>"` 형식으로 한 단계씩 실행하고, 각 줄의 `status`를 확인한 뒤 다음으로 넘어간다.
 
 1. `plan`으로 처리기 상태를 보고, 돌고 있으면 `nifi-stop`으로 멈춘다(아래 3의 이유). 아카이브를 `/var/tmp/pj3-collector-source.tar`로 올리고 `install --sha256 <sha256> --commit <커밋>`을 실행한다. v1 제어 파일이 있으면 운영 파일은 그대로 두고 `transition/`에 v2 제어 파일과 실행기를 준비한 뒤 `--check`로 확인한다. 기대값은 `TRANSITION_PENDING`이다. 새 제어 파일은 `enabled: false`, `image_store_config: null`이고, v1의 `output`, `workers`, `listing_interval`, `interval`, `pagination_template`을 이어받는다.
@@ -49,7 +51,7 @@ v1과 다른 점: 아카이브 최상위 폴더가 `commerce_crawler/`(기본값
 
 ## 새 릴리스 설치 (전환 이후)
 
-`install`만 실행한다. 제어 파일이 v2면 설치 경로 키만 바꾸고 `--check`로 확인한다. `categories`는 실행 중 바뀌면 안 되는 고정 옵션이라, 진행 중인 실행이 있으면 다음 재개 때 `fixed_options_changed`로 운영자 대기가 될 수 있다. 실행이 끝난 뒤 설치한다.
+`install`만 실행한다. 제어 파일이 v2면 설치 경로 키만 바꾸고 `--check`로 확인한다. `categories`는 새 릴리스의 `commerce_crawler/config/danawa_categories_71.json`을 가리킨다. 크롤러는 이 고정 옵션을 파일 내용의 sha256으로 비교하므로, 내용이 같으면 경로만 바뀌어도 `fixed_options_changed`가 되지 않는다.
 
 ## 시험
 

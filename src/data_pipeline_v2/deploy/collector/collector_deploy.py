@@ -291,6 +291,7 @@ class Deploy:
         check_prefix(prefix)
         if hashlib.sha256(p.archive.read_bytes()).hexdigest() != sha256:
             raise Refused('ARCHIVE_HASH_MISMATCH')
+        self.require_template(self.control())
         release = p.releases / sha256
         if not (release / 'source-manifest.json').exists():
             release.mkdir(parents=True, exist_ok=True, mode=0o755)
@@ -401,6 +402,7 @@ class Deploy:
             raise Refused('CONTROL_NOT_V1')
         if staged is None or control_problem(staged) or not p.next_launcher.is_file():
             raise Refused('STAGED_FILES_MISSING')
+        self.require_template(staged)
         # A swap stopped between its two replacements left the v2 launcher beside the backed-up v1 control.
         partial = (p.old_control.exists() and read(p.old_control) == current and p.launcher.exists()
                    and p.launcher.read_bytes() == p.next_launcher.read_bytes())
@@ -418,6 +420,13 @@ class Deploy:
         atomic_write(p.launcher, p.next_launcher.read_bytes(), 0o755)
         write_json(p.control, staged, uid=self.uid)
         return dict(status='SWAPPED', backup_control=str(p.old_control), backup_launcher=str(p.old_launcher))
+
+    def require_template(self, control):
+        """The pagination template is captured by an operator, never shipped: without it --check fails after
+        the launcher and control are written, so refuse before anything is."""
+        path = (control or {}).get('pagination_template') or self.paths.config / 'danawa_pagination.local.json'
+        if not Path(path).is_file():
+            raise Refused('PAGINATION_TEMPLATE_MISSING')
 
     def require_stopped(self, entity=None):
         """The v1 launcher reads its control before it takes collector.lock, and it ignores HOLD: with the
