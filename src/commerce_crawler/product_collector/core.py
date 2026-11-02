@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 from uuid import uuid4
 
 from . import quality
@@ -200,6 +200,30 @@ def run_result(report: dict, raw: list[dict], categories_incomplete: bool, inclu
 
 
 LISTING_FAILED = {"request_failed", "parse_failed", "no_products"}
+# A category the site took down answers its first listing page with a redirect to the home page
+# (status "removed": not a failure). Many at once looks like an outage: from REMOVED_CATEGORIES_MAX + 1
+# categories, or REMOVED_CATEGORIES_SHARE of all, counted over every attempt of the run, they all fail.
+REMOVED_CATEGORIES_MAX = 2
+REMOVED_CATEGORIES_SHARE = 0.10
+SITE_HOME_HOSTS = {"www.danawa.com", "danawa.com"}
+
+
+def redirect_to_home(error, category_id: str) -> str | None:
+    """Location of a listing redirect to the site's home page for the same category, else None."""
+    response = getattr(error, "response", None)
+    if not isinstance(error, requests.HTTPError) or response is None or not 300 <= response.status_code < 400:
+        return None
+    location = response.headers.get("Location")
+    if not location:
+        return None
+    target = urlparse(urljoin(response.url or "", location))
+    if target.hostname not in SITE_HOME_HOSTS or target.path not in {"", "/"}:
+        return None
+    return location if parse_qs(target.query).get("cate") == [category_id] else None
+
+
+def removals_plausible(removed: int, total: int) -> bool:
+    return removed <= REMOVED_CATEGORIES_MAX and removed < REMOVED_CATEGORIES_SHARE * total
 
 
 def categories_incomplete(categories: list[dict], stop_reasons=("request_limit",)) -> bool:
@@ -315,6 +339,7 @@ class RequestClient:
             attempt["status_code"] = response.status_code
             response.raise_for_status()
             if 300 <= response.status_code < 400:
+                attempt["location"] = response.headers.get("Location")
                 raise requests.HTTPError("redirect not followed", response=response)
             # requests defaults to Latin-1 for text/html without a charset.
             if not response.encoding or response.encoding.lower() == "iso-8859-1":
@@ -416,10 +441,12 @@ def collect(adapter: Adapter, client: RequestClient, categories: list[Category],
             # An empty page in an unrecognised format is a failed page, not the end of the listing:
             # request it again instead of keeping the category as done.
             outcome["pages"] = [p for p in outcome["pages"] if p["status"] != "empty"]
-        elif outcome.get("reason") in {"empty_page", "repeated_products", "max_pages", "category_limit", "total_limit"}:
+        elif outcome.get("reason") in {"empty_page", "repeated_products", "max_pages", "category_limit", "total_limit",
+                                       "redirect_to_home"}:
             continue
         outcome["pages"] = [p for p in outcome["pages"] if p["status"] in {"ok", "empty"}]
         outcome.pop("reason", None)
+        outcome.pop("location", None)
         seen = {key[1] for key in records.keys() if category.category_id in records.category_ids(key)}
         next_page = max((p["page"] for p in outcome["pages"]), default=category.start_page - 1) + 1
         state = {"category": category, "index": index, "outcome": outcome, "seen": seen,
@@ -454,8 +481,13 @@ def collect(adapter: Adapter, client: RequestClient, categories: list[Category],
             changed = []
             if error is not None:
                 state['done'] = True
+                location = redirect_to_home(error, category.category_id)
                 if isinstance(error, BudgetExhausted):
                     outcome['reason'] = page_outcome['reason'] = report['stop_reason'] = str(error)
+                elif location and page == 1 and not any(p['status'] == 'ok' for p in outcome['pages']):
+                    # Judged with the other removals once the listing ends (removals_plausible).
+                    outcome.update(status='removed', reason='redirect_to_home', location=location)
+                    page_outcome.update(status='removed', reason='redirect_to_home')
                 elif isinstance(error, (requests.RequestException, ValueError)):
                     outcome.update(status='request_failed' if isinstance(error, requests.RequestException) else 'parse_failed', reason=str(error))
                     page_outcome.update(status=outcome['status'], reason=str(error))
@@ -526,6 +558,21 @@ def collect(adapter: Adapter, client: RequestClient, categories: list[Category],
         for state in states:
             if not state['done']:
                 state['outcome']['reason'] = reason
+    removed = [c for c in report['categories'] if c['status'] == 'removed']
+    report.pop('removed_categories_rejected', None)
+    if removed and not removals_plausible(len(removed), len(categories)):
+        # Probably an outage: every one stays a failed listing, and a resume asks for them again.
+        for outcome in removed:
+            outcome.update(status='request_failed', reason='redirect_to_home_rejected')
+            for page_outcome in outcome['pages']:
+                if page_outcome['status'] == 'removed':
+                    page_outcome.update(status='request_failed', reason='redirect_to_home_rejected')
+            report['errors'].append({'stage': 'listing', 'url': outcome['url'], 'page': outcome['start_page'],
+                                     'reason': 'redirect_to_home_rejected', 'location': outcome.get('location')})
+        report['removed_categories_rejected'] = [c['category_id'] for c in removed]
+        removed = []
+    report['removed_categories'] = [{'category_id': c['category_id'], 'category_name': c.get('category_name'),
+                                     'location': c.get('location')} for c in removed]
     persist()
 
     client.interval = detail_interval

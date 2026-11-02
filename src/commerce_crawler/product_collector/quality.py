@@ -89,6 +89,8 @@ def evaluate(normalized, report: dict, mode: str = "warn", reused=frozenset()) -
             rejected += sum((diagnostics.get("rejected_products") or {}).get(k, 0) for k in ("invalid_code", "missing_name"))
         if category.get("reason") == "repeated_products":
             alerts.append({"signal": "listing_repeated_products", "category_id": category["category_id"]})
+        if category.get("status") == "removed":
+            alerts.append({"signal": "category_removed", "category_id": category["category_id"]})
         if pages and pages[0].get("status") == "empty" and not category.get("selected"):
             alerts.append({"signal": "listing_first_page_empty", "category_id": category["category_id"]})
     metrics["listing_rejected"] = {"count": rejected, "total": responded,

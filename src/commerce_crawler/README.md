@@ -171,6 +171,8 @@ python -m product_collector.abandon --output <수집기 --output 경로> [--run 
 
 `--download-images`를 쓰면 이미지 단계까지 끝난 뒤 결과를 확정한다. 그 전까지 상태는 `running`이다.
 
+**사라진 카테고리:** 다나와가 내린 카테고리는 목록 첫 페이지가 홈(`www.danawa.com/?cate=<같은 코드>`)으로 리다이렉트된다. 이 경우는 목록 실패가 아니라 소멸로 본다. 카테고리 상태는 `removed`(reason `redirect_to_home`)이고, `run_report.removed_categories`에 남으며, 품질 경보 `category_removed`가 붙는다. 소멸만으로는 partial이 되지 않는다. 다른 주소로 가는 리다이렉트나 1페이지가 아닌 페이지의 리다이렉트(재개·`start_page` 포함)는 지금처럼 실패다. 사이트 장애가 소멸처럼 보일 수 있어서, 한 실행(재개 포함 누적)에서 소멸이 `core.REMOVED_CATEGORIES_MAX`(2)를 넘거나 전체 카테고리의 `REMOVED_CATEGORIES_SHARE`(10%) 이상이면 모두 실패(`redirect_to_home_rejected`, `run_report.removed_categories_rejected`)로 되돌린다. 그러면 partial이 되고, 재개할 때 다시 요청한다. 받아들인 소멸 카테고리는 재개해도 다시 요청하지 않는다. 카테고리 목록 파일에서 빼는 일은 운영자가 따로 한다.
+
 상세 실패(request_failed·unrecognized·identity_mismatch)는 상품 하나로 실행 전체를 막지 않고 비율로 판정한다. 분모는 상세를 요청한 상품이다. 상한은 `quality.FAILURE_LIMITS`(요청 실패 1%, 인식 실패 1%, 다른 상품 페이지 0.5%)이고 warn 모드에서도 적용된다. 상세를 요청한 상품이 50건 미만이면 하나만 실패해도 partial이다. 결과는 `run_report.detail_failures`(건수, 상한, `failed_product_ids`)에 남는다.
 
 **적재 계약:** completed 실행에도 상세가 실패한 상품이 상한 안에서 들어 있다. 그런 상품은 `detail_status`가 ok가 아니고 상세 필드가 비어 있다. 적재·게시 쪽은 `detail_status`가 `ok`(또는 `not_needed`)가 아닌 상품을 빼거나 상세 미확보로 표시해야 한다. 현재 파이프라인 Silver는 `detail_status == "ok"`일 때만 상세를 성공으로 본다. 다만 이런 상품을 게시에서 제외하는 규칙은 아직 없다.
@@ -180,7 +182,7 @@ python -m product_collector.abandon --output <수집기 --output 경로> [--run 
 - 구조 신호 비율의 분모는 페이지를 받은 상세(ok·unrecognized·identity_mismatch)다.
 - 상세 구조 신호: 정규화 이미지 없음, 이름·값이 있는 규격 없음, 가격 있는 판매 제안 없음. 갤러리 장수 중앙값도 기록한다.
 - 목록 신호: POST 응답 상품 중 상품 코드나 이름이 없어 버린 비율(필터링 전 응답 기준)
-- 페이지를 받은 상세가 50건 미만이면 구조 신호 비율은 기록만 하고 판정하지 않는다. 카테고리별로 20건 이상이면 구조·상세 실패 상한으로 경보를 남긴다. 반복 페이지로 끝난 카테고리와 첫 페이지가 빈 카테고리도 경보다.
+- 페이지를 받은 상세가 50건 미만이면 구조 신호 비율은 기록만 하고 판정하지 않는다. 카테고리별로 20건 이상이면 구조·상세 실패 상한으로 경보를 남긴다. 반복 페이지로 끝난 카테고리, 첫 페이지가 빈 카테고리, 사라진 카테고리(`category_removed`)도 경보다.
 - 상한은 `quality.LIMITS`에 있다. 정상 실행으로 보정하기 전의 값이다.
 
 `--quality-gate warn`(기본)은 기록과 출력만 한다. `enforce`는 상한을 넘은 completed 실행을 `quality_failed`로 바꾼다. `off`는 기록하지 않는다. partial은 품질과 무관하게 partial로 남는다.

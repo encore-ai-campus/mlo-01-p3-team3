@@ -57,7 +57,8 @@ class FakeSession:
         if isinstance(value, Exception):
             raise value
         response = requests.Response()
-        response.status_code, body = value if isinstance(value, tuple) else (200, value)
+        response.status_code, body, *headers = value if isinstance(value, tuple) else (200, value)
+        response.headers.update(headers[0] if headers else {})
         response._content = body.encode("utf-8")
         response.encoding = "utf-8"
         response.url = url
