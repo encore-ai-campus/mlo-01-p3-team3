@@ -20,6 +20,6 @@
   "prune_abandoned": false,
   "handoff_since": "2026-11-01T00:00:00+00:00",
   "schedule": {"period_days": 7, "rest_hours": 24, "max_run_days": 10},
-  "disk": {"new_run_free_gb": 12, "resume_free_gb": 6},
+  "disk": {"new_run_free_gb": 16, "resume_free_gb": 8},
   "backoff_hours": {"blocked": [6, 24, 24], "retry": 1}
 }

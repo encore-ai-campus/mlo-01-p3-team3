@@ -121,6 +121,22 @@ class MeasureRunTests(unittest.TestCase):
             self.assertEqual(reuse['requested_because'], {'changed': 1, 'same_fingerprint': 1, 'new': 1})
             self.assertEqual(reuse['detail_status'], {'ok': 3, 'request_failed': 1, 'not_needed': 1})
 
+    def test_rss_logs_of_several_attempts_combine_into_hourly_peaks(self):
+        with tempfile.TemporaryDirectory() as root:
+            run = Path(root) / 'a'
+            write_run(run, report())
+            first, second = Path(root) / 'one.rss', Path(root) / 'two.rss'
+            # The first attempt in hour 0; the resumed attempt (another pid) in hour 1, VmHWM above VmRSS.
+            first.write_text('1793494800 41 102400 102400\n1793494860 41 204800 204800\n', encoding='utf-8')
+            second.write_text('1793498500 52 153600 409600\n', encoding='utf-8')
+            rss = measure_run.rss_summary([first, second], '2026-11-01T01:00:00+00:00', '2026-11-01T03:00:00+00:00')
+            self.assertEqual(rss, {'samples': 3, 'pids': 2, 'peak_rss_mb': 400.0,
+                                   'hourly_peak_mb': {'0': 200.0, '1': 150.0}})
+            stream = io.StringIO()
+            with redirect_stdout(stream):
+                measure_run.main([str(run), '--rss-log', str(first), '--rss-log', str(second), '--json'])
+            self.assertEqual(json.loads(stream.getvalue())['rss']['pids'], 2)
+
     def test_rss_log_peak_and_a_two_run_table(self):
         with tempfile.TemporaryDirectory() as root:
             first, second = Path(root) / 'a', Path(root) / 'b'
@@ -130,7 +146,8 @@ class MeasureRunTests(unittest.TestCase):
             # 2026-11-01T01:00Z and 01:00:30Z fall inside the run; the last sample is a later run's.
             log.write_text('1793494800 41 102400 204800\nnot a sample\n1793494830 41 307200 307200\n'
                            '1793600000 77 900000 900000\n', encoding='utf-8')
-            self.assertEqual(measure_run.measure(first, log)['rss'], {'samples': 2, 'pids': 1, 'peak_rss_mb': 300.0})
+            self.assertEqual(measure_run.measure(first, log)['rss'],
+                             {'samples': 2, 'pids': 1, 'peak_rss_mb': 300.0, 'hourly_peak_mb': {'1': 300.0}})
             stream = io.StringIO()
             with redirect_stdout(stream):
                 self.assertEqual(measure_run.main([str(first), str(second), '--rss-log', str(log)]), 0)

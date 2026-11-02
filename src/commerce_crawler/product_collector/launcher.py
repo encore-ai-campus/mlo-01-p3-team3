@@ -12,6 +12,8 @@ tick, supervise, release and stop also keep it in <root>/launcher/last.json for 
   <root>/launcher/supervisor.lock held by the supervise process while it lives
   <root>/HOLD                     operator stop: no new run, no resume (hand-off and prune still run)
   <root>/logs/<job_id|new>/<time>.log  collector output of one attempt
+  <root>/logs/<job_id|new>/<time>.rss  memory of that attempt's collector, one line a minute:
+                                  "<epoch> <pid> <VmRSS kB> <VmHWM kB>" (deploy/measure_run.py --rss-log)
   <runs>/handoff/<job_id>.json    hand-off to the pipeline (written once, never replaced)
 """
 from __future__ import annotations
@@ -38,6 +40,7 @@ HANDOFF_SCHEMA = 1
 READY_SECONDS = 30          # tick waits this long for supervise to record its attempt
 HANDOFF_ALERT_HOURS = 48
 RELEASE_EXTENSION_DAYS = 3  # a run released after max_run_days gets this much more time
+RSS_SAMPLE_SECONDS = 60     # supervise records the collector's memory this often (<attempt log>.rss)
 CHECK_TIMEOUT = 120
 PRUNE_TIMEOUT = 1800
 EXIT_OK, EXIT_ERROR, EXIT_CONFIG = 0, 1, 3
@@ -158,6 +161,44 @@ def child_peak_rss() -> int | None:
         return None
     peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
     return peak * (1 if sys.platform == 'darwin' else 1024) or None  # Linux counts kB
+
+
+def process_memory(pid: int, proc: Path = Path('/proc')) -> tuple[int, int] | None:
+    """(VmRSS kB, VmHWM kB) of a live process from /proc; None where there is no /proc or the process is gone."""
+    try:
+        text = (proc / str(pid) / 'status').read_text(encoding='ascii', errors='replace')
+    except OSError:
+        return None
+    values = {}
+    for line in text.splitlines():
+        name, _, rest = line.partition(':')
+        if name in ('VmRSS', 'VmHWM') and rest.split() and rest.split()[0].isdigit():
+            values[name] = int(rest.split()[0])
+    if 'VmRSS' not in values:
+        return None
+    return values['VmRSS'], values.get('VmHWM', values['VmRSS'])
+
+
+class MemorySampler:
+    """Appends the collector's memory to <attempt log>.rss every RSS_SAMPLE_SECONDS; never stops the collection."""
+
+    def __init__(self, path: Path, pid: int, now):
+        self.path, self.pid, self.now = path, pid, now
+        self.last: float | None = None
+
+    def maybe(self) -> None:
+        moment = time.monotonic()
+        if self.last is not None and moment - self.last < RSS_SAMPLE_SECONDS:
+            return
+        self.last = moment
+        try:
+            memory = process_memory(self.pid)
+            if memory is None:
+                return
+            with self.path.open('a', encoding='ascii') as stream:
+                stream.write(f'{int(self.now().timestamp())} {self.pid} {memory[0]} {memory[1]}\n')
+        except (OSError, ValueError):
+            pass
 
 
 def load_control(path: Path) -> dict:
@@ -870,7 +911,7 @@ class Launcher:
         log.parent.mkdir(parents=True, exist_ok=True)
         with self.state() as state:
             state['attempt'] = {'id': attempt, 'kind': kind, 'started_at': iso(started), 'pid': os.getpid(),
-                                'log': str(log), 'job_id': job, 'run_dir': str(previous) if job else None,
+                                'log': str(log), 'rss_log': str(log.with_suffix('.rss')), 'job_id': job, 'run_dir': str(previous) if job else None,
                                 'options': {k: self.control[k] for k in
                                             ('workers', 'listing_interval', 'interval', 'image_overlap')}}
         stop = {'requested': False}
@@ -895,8 +936,10 @@ class Launcher:
                     previous_handler = signal.signal(signal.SIGTERM, forward)
                 except ValueError:
                     previous_handler = None  # not the main thread (tests)
+            sampler = MemorySampler(log.with_suffix('.rss'), child.pid, self.now)
             try:
                 while True:
+                    sampler.maybe()
                     try:
                         code = child.wait(timeout=poll)
                         break

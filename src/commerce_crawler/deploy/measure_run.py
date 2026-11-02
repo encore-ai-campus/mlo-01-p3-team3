@@ -4,7 +4,8 @@
 
 Reads run_report.json, media/download_report.json, product_raw.jsonl and file sizes; writes nothing.
 With two runs the key values are shown side by side. Standard library only, so it runs with any
-python3 on the collector host. --rss-log is the sampler output of the plan: "<epoch> <pid> <VmRSS kB> <VmHWM kB>".
+python3 on the collector host. --rss-log is sampler output, "<epoch> <pid> <VmRSS kB> <VmHWM kB>" a line: the
+launcher writes one beside each attempt log (<root>/logs/<job_id>/<time>.rss); pass it once per attempt.
 """
 import argparse
 from collections import Counter
@@ -187,24 +188,36 @@ def disk_summary(directory: Path) -> dict:
     return summary
 
 
-def rss_summary(path: Path, start=None, end=None) -> dict:
-    """Samples between the run's start and end only: the sampler log may hold other runs."""
+def rss_summary(paths, start=None, end=None) -> dict:
+    """Samples between the run's start and end only: a sampler log may hold other runs.
+
+    paths is one log or several: the launcher writes one <attempt log>.rss per attempt, so a resumed run has more.
+    hourly_peak_mb maps hours since the run started (0, 1, ...) to the highest VmRSS sampled in that hour.
+    """
     start, end = when(start), when(end)
     peak = samples = 0
     pids = set()
-    for line in path.read_text(encoding='utf-8').splitlines():
-        fields = line.split()
-        if len(fields) >= 4 and all(f.isdigit() for f in fields[:4]):
-            at = int(fields[0])
-            if (start and at < start.timestamp()) or (end and at > end.timestamp()):
-                continue
-            samples += 1
-            pids.add(fields[1])
-            peak = max(peak, int(fields[2]), int(fields[3]))
-    return {'samples': samples, 'pids': len(pids), 'peak_rss_mb': round(peak / 1024, 1) if samples else None}
+    hourly = {}
+    for path in ([paths] if isinstance(paths, (str, Path)) else paths):
+        for line in Path(path).read_text(encoding='utf-8').splitlines():
+            fields = line.split()
+            if len(fields) >= 4 and all(f.isdigit() for f in fields[:4]):
+                at = int(fields[0])
+                if (start and at < start.timestamp()) or (end and at > end.timestamp()):
+                    continue
+                samples += 1
+                pids.add(fields[1])
+                peak = max(peak, int(fields[2]), int(fields[3]))
+                if start:
+                    hour = int((at - start.timestamp()) // 3600)
+                    hourly[hour] = max(hourly.get(hour, 0), int(fields[2]))
+    summary = {'samples': samples, 'pids': len(pids), 'peak_rss_mb': round(peak / 1024, 1) if samples else None}
+    if hourly:
+        summary['hourly_peak_mb'] = {str(h): round(kb / 1024, 1) for h, kb in sorted(hourly.items())}
+    return summary
 
 
-def measure(directory: Path, rss_log: Path = None) -> dict:
+def measure(directory: Path, rss_log=None) -> dict:
     directory = Path(directory)
     report = read_json(directory / 'run_report.json')
     if not isinstance(report, dict):
@@ -223,7 +236,7 @@ def measure(directory: Path, rss_log: Path = None) -> dict:
               'requests': phases, 'quality': quality_summary(report), 'images': images,
               'reuse': reuse_summary(directory, report), 'disk': disk_summary(directory)}
     if rss_log:
-        result['rss'] = rss_summary(Path(rss_log), report.get('started_at'), ended)
+        result['rss'] = rss_summary(rss_log, report.get('started_at'), ended)
     return result
 
 
@@ -268,7 +281,8 @@ def table(results) -> str:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description='Read-only measurements of collection runs')
     parser.add_argument('runs', nargs='+', type=Path, help='one run folder, or two to compare')
-    parser.add_argument('--rss-log', type=Path, help='sampler output for the first run')
+    parser.add_argument('--rss-log', type=Path, action='append',
+                        help='sampler output for the first run; repeat for each attempt (<root>/logs/<job>/*.rss)')
     parser.add_argument('--json', action='store_true', help='all values as JSON')
     args = parser.parse_args(argv)
     if len(args.runs) > 2:

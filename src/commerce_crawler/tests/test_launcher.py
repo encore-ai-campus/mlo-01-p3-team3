@@ -403,6 +403,58 @@ class OutcomeTests(unittest.TestCase):
         with patch.dict(sys.modules, {'resource': None}):
             self.assertIsNone(launcher_module.child_peak_rss())  # Windows has no resource module
 
+    def test_supervise_records_the_collector_memory_beside_the_attempt_log(self):
+        with tempfile.TemporaryDirectory() as root:
+            h = Harness(root)
+            with patch.object(launcher_module, 'process_memory', return_value=(1000, 2000)), \
+                    patch('builtins.print'):
+                h.launcher().tick()
+            attempt = h.state()['attempt']
+            rss = Path(attempt['rss_log'])
+            self.assertEqual(rss, Path(attempt['log']).with_suffix('.rss'))
+            lines = rss.read_text(encoding='ascii').splitlines()
+            # The fake collector ends within a minute: the first sample is taken right away, no second one.
+            self.assertEqual(len(lines), 1)
+            epoch, pid, current, high = lines[0].split()
+            self.assertEqual((current, high), ('1000', '2000'))
+            self.assertEqual(int(epoch), int(h.clock().timestamp()))
+            self.assertTrue(pid.isdigit())
+
+    def test_memory_sampler_waits_its_interval_and_never_raises(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'a.rss'
+            at = datetime(2026, 11, 1, tzinfo=timezone.utc)
+            sampler = launcher_module.MemorySampler(path, 7, lambda: at)
+            moments = iter([100.0, 130.0, 160.0, 161.0])
+            with patch.object(launcher_module.time, 'monotonic', side_effect=lambda: next(moments)), \
+                    patch.object(launcher_module, 'process_memory', side_effect=[(1, 2), (3, 4), None]):
+                sampler.maybe()  # 100: sampled
+                sampler.maybe()  # 130: too soon
+                sampler.maybe()  # 160: sampled
+                sampler.maybe()  # 161: too soon
+            self.assertEqual(path.read_text(encoding='ascii').splitlines(),
+                             [f'{int(at.timestamp())} 7 1 2', f'{int(at.timestamp())} 7 3 4'])
+            moments = iter([300.0])
+            with patch.object(launcher_module.time, 'monotonic', side_effect=lambda: next(moments)), \
+                    patch.object(launcher_module, 'process_memory', return_value=None):
+                sampler.maybe()  # the process is gone: nothing written
+            self.assertEqual(len(path.read_text(encoding='ascii').splitlines()), 2)
+            broken = launcher_module.MemorySampler(Path(root) / 'missing' / 'b.rss', 7, lambda: at)
+            with patch.object(launcher_module, 'process_memory', return_value=(1, 2)):
+                broken.maybe()  # an unwritable file does not stop the collection
+            self.assertFalse((Path(root) / 'missing').exists())
+
+    def test_process_memory_reads_vmrss_and_vmhwm_from_proc(self):
+        with tempfile.TemporaryDirectory() as root:
+            proc = Path(root)
+            (proc / '5').mkdir()
+            (proc / '5' / 'status').write_text('Name:\tpython\nVmHWM:\t  4096 kB\nVmRSS:\t  2048 kB\n', encoding='ascii')
+            (proc / '6').mkdir()
+            (proc / '6' / 'status').write_text('Name:\tzombie\n', encoding='ascii')
+            self.assertEqual(launcher_module.process_memory(5, proc), (2048, 4096))
+            self.assertIsNone(launcher_module.process_memory(6, proc))  # a zombie has no VmRSS
+            self.assertIsNone(launcher_module.process_memory(9, proc))  # gone
+
     def test_lost_supervisor_attempt_is_judged_from_its_log_and_files(self):
         with tempfile.TemporaryDirectory() as root:
             h = Harness(root)
