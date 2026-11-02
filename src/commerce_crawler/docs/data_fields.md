@@ -132,7 +132,7 @@ extractor_version 0.4부터 상세 응답 HTML 전체는 payload가 아니라 �
 
 `run_report.field_coverage`는 최상위 정규화 필드가 null이 아닌 상품 수다. 예를 들어 listing_prices 배열은 있지만 내부 amount가 null이어도 해당 배열은 observed에 포함된다. 유효 금액·배송비 등 하위 값 확보율은 각 원소를 추가로 검사해야 한다. 이 집계를 전 필드 완전성이나 BRD 보존 확인율로 해석하지 않는다.
 
-`run_report.categories[].status`는 ok, not_requested, request_failed, parse_failed, no_products, removed다. removed는 목록 첫 페이지가 사이트 홈으로 리다이렉트된 카테고리이고(reason `redirect_to_home`, location에 리다이렉트 주소), 실패가 아니다. 그 목록은 `run_report.removed_categories`(category_id, category_name, location)에 있다. 소멸이 너무 많아 장애로 본 실행은 해당 카테고리를 request_failed(reason `redirect_to_home_rejected`)로 두고 `run_report.removed_categories_rejected`에 코드를 남긴다. 리다이렉트 응답의 `requests[].location`에는 Location 헤더가 남는다.
+`run_report.categories[].status`는 ok, not_requested, request_failed, parse_failed, no_products, removed다. removed는 목록 첫 페이지가 사이트 홈으로 리다이렉트된 카테고리이고(reason `redirect_to_home`, location에 리다이렉트 주소), 실패가 아니다. 그 목록은 `run_report.removed_categories`(category_id, category_name, location)에 있다. 소멸이 너무 많아 장애로 본 실행은 해당 카테고리를 request_failed(reason `redirect_to_home_rejected`)로 두고 `run_report.removed_categories_rejected`에 코드를 남긴다. 운영자가 `accept-removals`로 인정한 카테고리(실행 폴더 `accepted_removals.json`)는 재개 때 다시 홈으로 리다이렉트되면 기준과 관계없이 removed가 되고 `run_report.accepted_removals`(category_id, accepted_at)에 남는다. 리다이렉트 응답의 `requests[].location`에는 Location 헤더가 남는다.
 
 execution_mode가 live이면 request_count와 requests는 해당 실행의 HTTP 시도다. offline_reprocess이면 request_count는 0이며 original_run_id, original_request_count, original_request_log에 원래 실행의 요청 근거가 있다. 재추출 작업이 새 HTTP 검증을 수행한 것은 아니다.
 

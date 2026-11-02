@@ -603,6 +603,101 @@ class LockTests(unittest.TestCase):
             self.assertEqual(json.loads(printed.call_args_list[-1].args[0])['status'], 'START_FAILED')
 
 
+class AcceptRemovalsTests(unittest.TestCase):
+    REJECTED = {'status': 'partial', 'exit': 2, 'report': {
+        'errors': [{'stage': 'listing', 'reason': 'redirect_to_home_rejected'}] * 3,
+        'removed_categories_rejected': ['2', '5', '7'],
+        'categories': [{'category_id': c, 'status': 'request_failed', 'reason': 'redirect_to_home_rejected',
+                        'location': f'https://www.danawa.com/?cate={c}'} for c in ('2', '5', '7')]}}
+
+    def accept(self, h, *argv):
+        with patch('builtins.print') as printed:
+            code = launcher_main(['--control', str(h.control_path), 'accept-removals', *argv])
+        return code, json.loads(printed.call_args_list[-1].args[0])
+
+    def rejected_twice(self, h):
+        h.scenario({'collector': {'job': 'r1', **self.REJECTED}})
+        h.tick()
+        h.clock.advance(hours=1)
+        h.tick()
+        self.assertEqual(h.tick()[1]['reason'], 'listing_after_retry')
+        return h.output / 'r1'
+
+    def test_accept_all_releases_the_listing_wait_and_the_next_tick_resumes(self):
+        with tempfile.TemporaryDirectory() as root:
+            h = Harness(root)
+            directory = self.rejected_twice(h)
+            code, line = self.accept(h)
+            self.assertEqual((code, line['status'], line['accepted']), (0, 'ACCEPTED', ['2', '5', '7']))
+            self.assertEqual(line['released']['reason'], 'listing_after_retry')
+            saved = json.loads((directory / 'accepted_removals.json').read_text(encoding='utf-8'))
+            self.assertEqual(saved['job_id'], 'r1')
+            self.assertEqual([(c['category_id'], c['rejected_location']) for c in saved['categories']],
+                             [(c, f'https://www.danawa.com/?cate={c}') for c in ('2', '5', '7')])
+            self.assertNotIn('operator_wait', h.state())
+            self.assertNotIn('next_at', h.state()['runs']['r1'])
+            h.scenario({'collector': {'job': 'r1'}})
+            line = h.tick()[1]
+            self.assertEqual((line['status'], line['kind']), ('STARTED', 'resume'))
+            self.assertNotIn('--new-run', h.calls()[-1])
+            self.assertEqual(len(h.calls()), 3)
+            self.assertEqual(h.handoff('r1')['job_id'], 'r1')
+
+    def test_accept_some_then_the_rest_keeps_the_first_time(self):
+        with tempfile.TemporaryDirectory() as root:
+            h = Harness(root)
+            directory = self.rejected_twice(h)
+            line = self.accept(h, '--categories', '5')[1]
+            self.assertEqual((line['accepted'], line['pending']), (['5'], ['2', '7']))
+            first = json.loads((directory / 'accepted_removals.json').read_text(encoding='utf-8'))['categories']
+            h.clock.advance(hours=2)
+            line = self.accept(h)[1]
+            self.assertEqual(line['pending'], [])
+            saved = json.loads((directory / 'accepted_removals.json').read_text(encoding='utf-8'))['categories']
+            self.assertEqual([c['category_id'] for c in saved], ['5', '2', '7'])
+            self.assertEqual(saved[0], first[0])
+            code, line = self.accept(h, '--categories', '9')
+            self.assertEqual((code, line['status'], line['categories']), (1, 'NOT_REJECTED', ['9']))
+
+    def test_an_empty_category_list_is_refused_not_taken_as_all(self):
+        with tempfile.TemporaryDirectory() as root:
+            h = Harness(root)
+            directory = self.rejected_twice(h)
+            for value in ('', ' , ,'):
+                with self.subTest(value=value):
+                    code, line = self.accept(h, '--categories', value)
+                    self.assertEqual((code, line['status']), (3, 'NO_CATEGORIES'))
+            self.assertFalse((directory / 'accepted_removals.json').exists())
+            self.assertEqual(h.state()['operator_wait']['reason'], 'listing_after_retry')
+            # The tick lock was given back: a plain accept still works.
+            self.assertEqual(self.accept(h)[1]['status'], 'ACCEPTED')
+
+    def test_refused_while_running_without_a_run_or_without_rejections(self):
+        with tempfile.TemporaryDirectory() as root:
+            h = Harness(root)
+            (h.root / 'launcher').mkdir(exist_ok=True)
+            self.assertEqual(self.accept(h)[1]['status'], 'NO_ACTIVE_RUN')
+            self.rejected_twice(h)
+            with writer_lock(h.root / 'launcher' / 'supervisor.lock'):
+                self.assertEqual(self.accept(h)[1]['status'], 'RUN_IN_PROGRESS')
+            with writer_lock(h.root / 'launcher' / 'tick.lock'):
+                # A tick deciding now could start a resume: refused rather than racing it.
+                self.assertEqual(self.accept(h)[1]['status'], 'RUN_IN_PROGRESS')
+            h.output.mkdir(exist_ok=True)
+            with writer_lock(h.output / '.collection.lock'):
+                self.assertEqual(self.accept(h)[1]['status'], 'RUN_IN_PROGRESS')
+            self.assertFalse((h.output / 'r1' / 'accepted_removals.json').exists())
+        with tempfile.TemporaryDirectory() as root:
+            h = Harness(root)
+            listing = {'status': 'partial', 'exit': 2, 'report': {
+                'errors': [{'stage': 'listing', 'reason': 'timeout'}],
+                'categories': [{'category_id': '1', 'status': 'request_failed'}]}}
+            h.scenario({'collector': {'job': 'r1', **listing}})
+            h.tick()
+            code, line = self.accept(h)
+            self.assertEqual((code, line['status']), (1, 'NOTHING_TO_ACCEPT'))
+
+
 class HandoffTests(unittest.TestCase):
     def completed_run(self, h, job, started='2026-10-20T00:00:00+00:00', **config):
         directory = h.output / job

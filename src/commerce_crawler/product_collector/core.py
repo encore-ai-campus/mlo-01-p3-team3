@@ -226,6 +226,17 @@ def removals_plausible(removed: int, total: int) -> bool:
     return removed <= REMOVED_CATEGORIES_MAX and removed < REMOVED_CATEGORIES_SHARE * total
 
 
+def accepted_removals(directory) -> dict[str, dict]:
+    """Categories an operator accepted as removed for this run (launcher accept-removals), by id."""
+    from .checkpoint import ACCEPTED_REMOVALS
+    try:
+        value = json.loads((Path(directory) / ACCEPTED_REMOVALS).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    entries = value.get("categories") if isinstance(value, dict) else None
+    return {str(e["category_id"]): e for e in entries or [] if isinstance(e, dict) and e.get("category_id")}
+
+
 def categories_incomplete(categories: list[dict], stop_reasons=("request_limit",)) -> bool:
     """A category not listed to its end. A failed listing still left after a resume counts too:
     the resume moved its error to previous_errors, so errors alone would call the run completed."""
@@ -560,6 +571,16 @@ def collect(adapter: Adapter, client: RequestClient, categories: list[Category],
                 state['outcome']['reason'] = reason
     removed = [c for c in report['categories'] if c['status'] == 'removed']
     report.pop('removed_categories_rejected', None)
+    # A removal an operator accepted still had to redirect home again in this run to count as removed;
+    # it is not judged with the others, which keep the outage limits on their own.
+    accepted = accepted_removals(checkpoint.directory) if checkpoint else {}
+    vouched = [c for c in removed if c['category_id'] in accepted]
+    removed = [c for c in removed if c['category_id'] not in accepted]
+    if vouched:
+        report['accepted_removals'] = [{'category_id': c['category_id'],
+                                        'accepted_at': accepted[c['category_id']].get('accepted_at')} for c in vouched]
+    else:
+        report.pop('accepted_removals', None)
     if removed and not removals_plausible(len(removed), len(categories)):
         # Probably an outage: every one stays a failed listing, and a resume asks for them again.
         for outcome in removed:
@@ -571,6 +592,8 @@ def collect(adapter: Adapter, client: RequestClient, categories: list[Category],
                                      'reason': 'redirect_to_home_rejected', 'location': outcome.get('location')})
         report['removed_categories_rejected'] = [c['category_id'] for c in removed]
         removed = []
+    kept = {id(c) for c in vouched + removed}
+    removed = [c for c in report['categories'] if id(c) in kept]  # in category order
     report['removed_categories'] = [{'category_id': c['category_id'], 'category_name': c.get('category_name'),
                                      'location': c.get('location')} for c in removed]
     persist()

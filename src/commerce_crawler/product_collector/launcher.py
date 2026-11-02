@@ -15,6 +15,7 @@ tick, supervise, release and stop also keep it in <root>/launcher/last.json for 
   <root>/logs/<job_id|new>/<time>.rss  memory of that attempt's collector, one line a minute:
                                   "<epoch> <pid> <VmRSS kB> <VmHWM kB>" (deploy/measure_run.py --rss-log)
   <runs>/handoff/<job_id>.json    hand-off to the pipeline (written once, never replaced)
+  <run>/accepted_removals.json    removals the operator accepted (accept-removals); a resume still checks them
 """
 from __future__ import annotations
 
@@ -32,7 +33,7 @@ import sys
 import time
 from uuid import uuid4
 
-from .checkpoint import HANDOFF_DIR, LOADED_MARKER, writer_lock
+from .checkpoint import ACCEPTED_REMOVALS, HANDOFF_DIR, LOADED_MARKER, writer_lock
 
 DEFAULT_CONTROL = Path('/var/lib/pj3/product-pipeline/nifi/collector/config/collector-control.json')
 CONTRACT_VERSION = 2
@@ -1030,6 +1031,67 @@ class Launcher:
         return self.finish('release', 'RELEASED' if wait else 'NOTHING_TO_RELEASE', released=wait,
                            start_now=start_now)
 
+    def accept_removals(self, categories: list[str] | None = None) -> int:
+        """Accept, for the unfinished run, categories it rejected as removed (too many at once looked
+        like an outage). They count as removed only when a resume finds them redirecting home again."""
+        try:
+            self.load()
+        except ConfigError as exc:
+            return self.finish('accept-removals', 'CONFIG_INVALID', EXIT_CONFIG, reason=str(exc))
+        if categories is not None and not categories:
+            return self.finish('accept-removals', 'NO_CATEGORIES', EXIT_CONFIG)
+        self.home.mkdir(parents=True, exist_ok=True)
+        # Held like a tick (tick.lock, then supervisor.lock; both non-blocking, so no deadlock): no tick can
+        # start a resume while the file and the state change, and a running attempt is refused.
+        with try_lock(self.home / 'tick.lock') as tick, try_lock(self.home / 'supervisor.lock') as supervisor:
+            if not (tick and supervisor):
+                return self.finish('accept-removals', 'RUN_IN_PROGRESS', EXIT_ERROR)
+            return self._accept_removals(categories)
+
+    def _accept_removals(self, categories: list[str] | None) -> int:
+        directory = self.active_dir()
+        if directory is None or not (directory / 'run_config.json').is_file():
+            return self.finish('accept-removals', 'NO_ACTIVE_RUN', EXIT_ERROR)
+        # Kept, not probed: a collector started by hand meanwhile cannot open the run while it changes.
+        with try_lock(self.runs / '.collection.lock') as collection, try_lock(directory / 'writer.lock') as writer:
+            if not (collection and writer):
+                return self.finish('accept-removals', 'RUN_IN_PROGRESS', EXIT_ERROR)
+            return self._accept_in_run(directory, categories)
+
+    def _accept_in_run(self, directory: Path, categories: list[str] | None) -> int:
+        job = self.job_of(directory)
+        report = read_json(directory / 'run_report.json') or {}
+        rejected = [str(c) for c in report.get('removed_categories_rejected') or []]
+        if report.get('job_id') != job or not rejected:
+            return self.finish('accept-removals', 'NOTHING_TO_ACCEPT', EXIT_ERROR, job_id=job)
+        unknown = sorted(set(categories or ()) - set(rejected))
+        if unknown:
+            return self.finish('accept-removals', 'NOT_REJECTED', EXIT_ERROR, job_id=job, categories=unknown,
+                               rejected=rejected)
+        chosen = [c for c in rejected if not categories or c in categories]
+        locations = {str(c.get('category_id')): c.get('location') for c in report.get('categories') or []}
+        path = directory / ACCEPTED_REMOVALS
+        existing = read_json(path)
+        entries = {str(e['category_id']): e for e in (existing or {}).get('categories') or []
+                   if isinstance(e, dict) and e.get('category_id')} if isinstance(existing, dict) else {}
+        at = iso(self.now())
+        for category in chosen:
+            entries.setdefault(category, {'category_id': category, 'accepted_at': at,
+                                          'rejected_location': locations.get(category)})
+        write_json(path, {'job_id': job, 'categories': list(entries.values())})
+        with self.state() as state:
+            # The operator acted on this run: the next tick resumes it instead of waiting out the backoff,
+            # and the wait its failed listings caused is over. Any other wait stays for release.
+            entry = state['runs'].setdefault(job, {})
+            for key in ('streak', 'last_cause', 'next_at'):
+                entry.pop(key, None)
+            wait = state.get('operator_wait') or {}
+            released = wait if wait.get('target') == job and wait.get('reason') == 'listing_after_retry' else None
+            if released:
+                state.pop('operator_wait', None)
+        return self.finish('accept-removals', 'ACCEPTED', job_id=job, accepted=chosen,
+                           pending=[c for c in rejected if c not in entries], released=released)
+
     def stop(self) -> int:
         """SIGTERM to the supervisor; it passes SIGINT on, and the collector saves the run as interrupted."""
         state = self.read_state()
@@ -1073,6 +1135,8 @@ def main(argv=None) -> int:
     commands.add_parser('status', help='현재 상태(네트워크 요청 없음)')
     release = commands.add_parser('release', help='운영자 대기 해제')
     release.add_argument('--start-now', action='store_true', help='7일·휴지 조건을 한 번 건너뛰고 새 실행')
+    accept = commands.add_parser('accept-removals', help='소멸 기준을 넘어 실패로 되돌린 카테고리를 운영자가 인정(재개 때 다시 확인)')
+    accept.add_argument('--categories', help='쉼표로 구분한 카테고리 코드. 없으면 거부된 것 전부')
     commands.add_parser('stop', help='감독 프로세스를 멈춤(수집은 interrupted로 저장). HOLD와 함께 쓴다')
     args = parser.parse_args(argv)
     launcher = Launcher(args.control)
@@ -1089,6 +1153,11 @@ def main(argv=None) -> int:
             return launcher.release(args.start_now)
         if args.command == 'stop':
             return launcher.stop()
+        if args.command == 'accept-removals':
+            # Omitted: every rejected category. Given but empty ("", " , "): refused, never "all".
+            chosen = (None if args.categories is None
+                      else [c.strip() for c in args.categories.split(',') if c.strip()])
+            return launcher.accept_removals(chosen)
     except Exception as exc:  # the last line still tells the monitor what happened
         return launcher.finish(args.command or 'check', 'LAUNCHER_ERROR', EXIT_ERROR,
                                record=launcher.home.is_dir(), reason=f'{type(exc).__name__}: {exc}')

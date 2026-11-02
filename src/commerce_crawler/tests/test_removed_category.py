@@ -1,10 +1,11 @@
 """A category the site took down redirects its first listing page home: removed, not a failure."""
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
 from product_collector import quality
-from product_collector.checkpoint import open_collection
+from product_collector.checkpoint import ACCEPTED_REMOVALS, open_collection
 from product_collector.core import Category, RequestClient, collect
 from product_collector.danawa import DanawaAdapter
 from test_product_collector import FakeSession, detail, listing
@@ -156,6 +157,69 @@ class RemovedCategoryTests(unittest.TestCase):
                 self.assertEqual(report['result'], 'completed')
                 self.assertEqual(report['removed_categories'], [])
                 self.assertNotIn('removed_categories_rejected', report)
+
+
+def accept(directory, *category_ids):
+    """What launcher accept-removals writes into the run."""
+    (Path(directory) / ACCEPTED_REMOVALS).write_text(json.dumps({'categories': [
+        {'category_id': c, 'accepted_at': '2026-11-03T00:00:00+00:00'} for c in category_ids]}), encoding='utf-8')
+
+
+class AcceptedRemovalTests(unittest.TestCase):
+    def rejected_run(self, root, removed=('2', '5', '7')):
+        with open_collection(Path(root), ADAPTER, {}) as store:
+            _, report, _ = run(30, {c: home(c) for c in removed}, store)
+            self.assertEqual(report['removed_categories_rejected'], list(removed))
+            return store.directory
+
+    def test_accepted_rejections_complete_the_run_after_one_more_check(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = self.rejected_run(root)
+            accept(directory, '2', '5', '7')
+            with open_collection(Path(root), ADAPTER, {}) as store:
+                responses = {ADAPTER.category_url(c): home(c) for c in ('2', '5', '7')}
+                _, report, session = resume(store, 30, responses)
+            # Each accepted category is asked once more and still redirects home.
+            self.assertEqual(sorted(url for url, _ in session.calls), sorted(responses))
+            self.assertEqual(report['result'], 'completed')
+            self.assertEqual([c['category_id'] for c in report['removed_categories']], ['2', '5', '7'])
+            self.assertEqual([c['category_id'] for c in report['accepted_removals']], ['2', '5', '7'])
+            self.assertNotIn('removed_categories_rejected', report)
+            self.assertEqual({c['status'] for c in report['categories'] if c['category_id'] in ('2', '5', '7')}, {'removed'})
+
+    def test_only_the_accepted_ones_skip_the_limit(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = self.rejected_run(root, ('2', '5', '7', '9'))
+            accept(directory, '2', '5')
+            with open_collection(Path(root), ADAPTER, {}) as store:
+                _, report, _ = resume(store, 30, {ADAPTER.category_url(c): home(c) for c in ('2', '5', '7', '9')})
+            # 7 and 9 are judged alone: two of thirty pass the limits, so the run completes.
+            self.assertEqual(report['result'], 'completed')
+            self.assertEqual([c['category_id'] for c in report['accepted_removals']], ['2', '5'])
+            self.assertEqual([c['category_id'] for c in report['removed_categories']], ['2', '5', '7', '9'])
+        with tempfile.TemporaryDirectory() as root:
+            directory = self.rejected_run(root, ('2', '5', '7', '9', '11'))
+            accept(directory, '2', '5')
+            with open_collection(Path(root), ADAPTER, {}) as store:
+                _, report, _ = resume(store, 30, {ADAPTER.category_url(c): home(c) for c in ('2', '5', '7', '9', '11')})
+            # Three unaccepted ones still look like an outage; the accepted two are removed.
+            self.assertEqual(report['result'], 'partial')
+            self.assertEqual(report['removed_categories_rejected'], ['7', '9', '11'])
+            self.assertEqual([c['category_id'] for c in report['removed_categories']], ['2', '5'])
+
+    def test_an_accepted_category_that_lists_again_is_collected(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = self.rejected_run(root)
+            accept(directory, '2', '5', '7')
+            with open_collection(Path(root), ADAPTER, {}) as store:
+                responses = {ADAPTER.category_url(c): listing(str(100 + int(c))) for c in ('2', '5', '7')}
+                responses.update({f'https://prod.danawa.com/info/?pcode={100 + int(c)}': detail(str(100 + int(c)))
+                                  for c in ('2', '5', '7')})
+                raw, report, _ = resume(store, 30, responses)
+            self.assertEqual(report['result'], 'completed')
+            self.assertEqual(len(raw), 30)
+            self.assertEqual(report['removed_categories'], [])
+            self.assertNotIn('accepted_removals', report)
 
 
 if __name__ == '__main__':

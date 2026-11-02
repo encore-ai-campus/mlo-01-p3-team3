@@ -370,6 +370,8 @@ ABANDONED = 'abandoned'
 
 HANDOFF_DIR = 'handoff'
 LOADED_MARKER = 'pipeline_loaded.json'
+# Removals an operator accepted for this run (launcher accept-removals); read by collect on a resume.
+ACCEPTED_REMOVALS = 'accepted_removals.json'
 
 
 def handoff_pending(output, directory, job):
