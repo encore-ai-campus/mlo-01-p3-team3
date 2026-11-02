@@ -2,12 +2,14 @@
 import hashlib
 import heapq
 import io
+import os
 from contextlib import ExitStack, closing
 from itertools import zip_longest
 from pathlib import Path
 import re
 import shutil
 import tempfile
+from uuid import uuid4
 
 from .contracts import (GALLERY_FIELDS, IMAGE_META, canonical, collector_payload_hash,
                         digest, now, observation_key, utc, valid_product_url)
@@ -96,6 +98,51 @@ def _sorted_unique(path, work):
             yield row
 
 
+def _same_file(a, b):
+    return (a.st_dev, a.st_ino, a.st_size, a.st_mtime_ns) == (b.st_dev, b.st_ino, b.st_size, b.st_mtime_ns)
+
+
+def _link_image(source, read_stat, target):
+    """Hard-link a verified media file into the snapshot instead of copying its bytes (same filesystem).
+
+    Relies on the collector's media being immutable once written (confirmed with the crawler, 2026-11-03):
+    a photo is written under a temporary name and renamed into place (a new inode), an existing valid file
+    with the same sha256 is not written again, category links and detail pages are also temp+replace, and
+    prune only unlinks a loaded run's media. So a replaced path never rewrites the bytes a link points to.
+    The same holds on this side: v2 must never change a sealed photo's bytes or mode in place. The link is accepted
+    only when it is the very inode whose bytes were read and checked (same device, inode, size and
+    mtime); anything else, or any link error (another filesystem, permissions, link limit), returns
+    False and the caller writes the checked bytes as before. prepare() hashes every sealed file again
+    and refuses an image whose bytes no longer match its sha256 key.
+
+    The snapshot then shares the inode with the collector's media: nothing may change a sealed file's
+    mode, owner or bytes in place. prepare, ingest-handoff and the rsync transfer do not (rsync -a
+    without -H sends a plain single-link copy); deleting either side (prune, rmtree) leaves the other."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_name(target.name + ".tmp-" + uuid4().hex)
+    try:
+        try:
+            os.link(source, temp)
+        except OSError:
+            return False
+        if not _same_file(os.stat(temp), read_stat):
+            return False
+        # The collector renames photos into place without fsync; make the shared bytes durable before the
+        # seal is published, as atomic_bytes did for a copy. Linux fsyncs a read-only descriptor; Windows
+        # (local tests only) needs a writable handle and is skipped.
+        if os.name != "nt":
+            descriptor = os.open(temp, os.O_RDONLY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        os.replace(temp, target)
+        sync_dir(target.parent)
+        return True
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def _gallery(normal, media, media_root, build, budget=None):
     observed, acquired = normal.get("images") or [], (media or normal).get("images") or []
     if not isinstance(observed, list) or not isinstance(acquired, list) or len(observed) != len(acquired):
@@ -123,9 +170,11 @@ def _gallery(normal, media, media_root, build, budget=None):
             if media_root is None:
                 raise PipelineError("MEDIA_ROOT_REQUIRED")
             path = confined(media_root, image.get("local_path"))
-            if path.stat().st_size > 20 * 1024 * 1024:
-                raise PipelineError("IMAGE_TOO_LARGE")
-            data = path.read_bytes()
+            with path.open("rb") as stream:
+                read_stat = os.fstat(stream.fileno())
+                if read_stat.st_size > 20 * 1024 * 1024:
+                    raise PipelineError("IMAGE_TOO_LARGE")
+                data = stream.read()
             actual = inspect_image(data)
             if any(image.get(k) != v for k, v in actual.items()):
                 raise PipelineError("IMAGE_CHECKSUM_OR_METADATA_MISMATCH")
@@ -145,7 +194,7 @@ def _gallery(normal, media, media_root, build, budget=None):
                         raise PipelineError("IMAGE_CATEGORY_FILE_MISMATCH")
             key = f"images/sha256/{actual['sha256'][:2]}/{actual['sha256']}.{actual['extension']}"
             target = confined(build, key)
-            if not target.exists():
+            if not target.exists() and not _link_image(path, read_stat, target):
                 if budget is not None:
                     budget.reserve(len(data))
                 atomic_bytes(target, data)
@@ -263,6 +312,10 @@ def prepare(export, destination, media_manifest=None, writer_held=False):
             raise PipelineError("INPUT_CHANGED_DURING_PREPARE")
         stable_files = {p.relative_to(build).as_posix(): {"sha256": sha_file(p), "bytes": p.stat().st_size}
                         for p in sorted(build.rglob("*")) if p.is_file()}
+        # Photos may be hard links to the collector's media: the sealed bytes must still be the ones checked.
+        if any(name.startswith("images/sha256/") and info["sha256"] != Path(name).stem
+               for name, info in stable_files.items()):
+            raise PipelineError("IMAGE_CHANGED_DURING_PREPARE")
         stable = {"schema_version": 1, "kind": "FULL_EXPORT", "files": stable_files,
                   "product_count": output_count, "verified_image_relations": image_count,
                   "collection_run_id": next(iter(run_ids))}
