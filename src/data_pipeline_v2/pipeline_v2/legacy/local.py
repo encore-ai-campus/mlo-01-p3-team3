@@ -17,6 +17,11 @@ class FileLedger:
 
     @contextmanager
     def exclusive(self):
+        # Created before any observation: concurrent ingest workers would otherwise create them while
+        # another thread's confined() resolves a path inside (on Windows resolve() can then return a
+        # form that is not under the root and the path is refused).
+        for name in ("observations", "raw_products", "attempts", "snapshots"):
+            (self.directory / name).mkdir(parents=True, exist_ok=True)
         with lock(self.directory / "writer.lock"):
             marker = self.directory / "target.json"
             expected = {"mode": "rehearsal", "target_fingerprint": self.settings.fingerprint}
@@ -119,10 +124,22 @@ class FileLedger:
 
 class FileObjects:
     def __init__(self, directory):
+        import threading
         self.directory = Path(directory).resolve()
         self.writes = 0
+        # Rehearsal only: one call at a time, so concurrent workers never create a shared parent
+        # (images/sha256/xx) while another resolves a path under it (see FileLedger.exclusive).
+        self._serial = threading.RLock()
 
     def ensure(self, key, source, checksum, size):
+        with self._serial:
+            return self._ensure(key, source, checksum, size)
+
+    def verify_stored(self, key, checksum, size):
+        with self._serial:
+            return self._verify_stored(key, checksum, size)
+
+    def _ensure(self, key, source, checksum, size):
         import hashlib
         data = source.read_bytes()
         if len(data) != size or hashlib.sha256(data).hexdigest() != checksum:
@@ -136,7 +153,7 @@ class FileObjects:
         self.writes += 1
         return True
 
-    def verify_stored(self, key, checksum, size):
+    def _verify_stored(self, key, checksum, size):
         target = confined(self.directory, key)
         if not target.exists():
             raise PipelineError("OBJECT_NOT_STORED")

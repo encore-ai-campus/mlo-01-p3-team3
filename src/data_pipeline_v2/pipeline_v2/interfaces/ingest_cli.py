@@ -6,14 +6,22 @@ ledger row, so rows registered by the v1 ingest stay resumable."""
 import argparse
 from contextlib import ExitStack, contextmanager
 import hashlib
+import json
 import os
+import re
+import time
 from pathlib import Path
 
 from ..legacy.config import Settings
 from ..legacy.console import emit
-from ..legacy.contracts import canonical
+from ..legacy.contracts import canonical, now
 from ..legacy.errors import PipelineError
 from ..legacy.files import atomic_bytes, atomic_json, lock, read_json, rows
+
+# Observations in flight at once. Latency, not CPU, bounds one observation (~35 round trips,
+# 0.5 s on the server with load 0.1), so throughput grows with this until the 10 MB/s VM links
+# or the GIL (~20 ms CPU per observation) bind.
+INGEST_WORKERS = 8
 from ..legacy.snapshot import prepare, verify
 
 COMMANDS = {'ingest-prepare', 'ingest-plan', 'ingest-rehearse', 'ingest-preflight', 'ingest'}
@@ -151,8 +159,10 @@ def record_loaded(state, snapshot, final):
     if len(pairs) != final['products'] or len({key for _, key in pairs}) != len(pairs):
         raise PipelineError('LOADED_KEYS_MISMATCH')
     keys = canonical(pairs).encode()
-    # Two ingests of one snapshot finishing together must not both pass the check.
-    with lock(state / 'loaded.lock'):
+    # Two ingests of one snapshot finishing together must not both pass the check. The record is also
+    # written under confirmed.lock, the lock a part is written under after checking for this record,
+    # so no part can appear once the record exists (its keys would be published twice).
+    with lock(state / 'loaded.lock'), waited_lock(state / 'confirmed.lock'):
         if path.exists():
             return
         atomic_bytes(folder / (final['snapshot_id'] + '.keys.json'), keys)
@@ -162,6 +172,128 @@ def record_loaded(state, snapshot, final):
             'target_fingerprint': final['target_fingerprint'], 'products': final['products'],
             'keys': len(pairs), 'keys_sha256': hashlib.sha256(keys).hexdigest(),
             'ingestion_run_id': final['ingestion_run_id'], 'finished_at': final['finished_at']})
+
+
+# <state>/confirmed/<snapshot_id>/<seq>.json (+ <seq>.keys.json): the observations whose raw document is
+# confirmed, CONFIRMED_BATCH at a time, written while the ingest runs so the publish tick can load them
+# before the whole snapshot is loaded (loading overlaps the ingest). A part only ever holds confirmed raw
+# documents, so it stays valid if the ingest later fails or is interrupted. Each key is in at most one
+# part: a resumed ingest re-adds every confirmed observation (written or reused) and the ones already in a
+# part are skipped, so the parts of all runs together hold each confirmed key once. After the snapshot is
+# loaded no part is written; the tick publishes the loaded keys that no part holds as the last load.
+# The loaded record and prune rule stay per snapshot.
+CONFIRMED_DIR = 'confirmed'
+CONFIRMED_BATCH = 1000
+# Operator overrides read by `ingest` when the option is not given (the Master gate passes none):
+# <state>/ingest-options.json {"workers": 4, "confirmed_batch": 1000}, e.g. fewer workers while a load
+# publishes on the same Mongo and VM links.
+OPTIONS_FILE = 'ingest-options.json'
+PART_NAME = re.compile(r'(\d{6})\.json')
+
+
+@contextmanager
+def waited_lock(path, seconds=60.0, pause=0.05):
+    """lock() waits instead of failing: parts of two ingests sharing a state may flush at the same moment."""
+    deadline = time.monotonic() + seconds
+    with ExitStack() as stack:
+        while True:
+            try:
+                stack.enter_context(lock(path))
+                break
+            except PipelineError as exc:
+                if exc.code != 'WRITER_ACTIVE' or time.monotonic() >= deadline:
+                    raise
+                time.sleep(pause)
+        yield
+
+
+def read_part(folder, name):
+    """One part's record and its [source_product_id, observation_key] pairs, verified against each other."""
+    record = read_json(folder / name)
+    data = (folder / (name[:-5] + '.keys.json')).read_bytes()
+    pairs = json.loads(data)
+    if (not isinstance(record, dict) or record.get('seq') != int(name[:6]) or len(pairs) != record.get('keys')
+            or hashlib.sha256(data).hexdigest() != record.get('keys_sha256')):
+        raise PipelineError('CONFIRMED_PART_INVALID', name)
+    return record, pairs
+
+
+class ConfirmedParts:
+    def __init__(self, state, snapshot, target, fingerprint, size, run_id=None):
+        manifest = read_json(Path(snapshot) / 'snapshot.json')
+        self.state, self.snapshot_id = Path(state), manifest['snapshot_id']
+        self.collection_run_id = manifest.get('collection_run_id')
+        self.folder = self.state / CONFIRMED_DIR / self.snapshot_id
+        self.target, self.fingerprint, self.size, self.run_id = target, fingerprint, size, run_id
+        # A loaded snapshot is published from its loaded record; parts after it would publish twice.
+        self.closed = (self.state / LOADED_DIR / (self.snapshot_id + '.json')).exists()
+        self.seen, self.pending, self.seq, self.written = set(), [], 0, 0
+        self.catch_up()
+
+    def catch_up(self):
+        """Take in the parts written since this sink last looked (another ingest of the same state could
+        have written some), so a key is never parted twice and a sequence number never reused. Returns
+        the keys those parts hold."""
+        taken = set()
+        if not self.folder.is_dir():
+            return taken
+        for path in sorted(self.folder.iterdir()):
+            match = PART_NAME.fullmatch(path.name)
+            if match and int(match.group(1)) > self.seq:
+                record, pairs = read_part(self.folder, path.name)
+                if record.get('snapshot_id') != self.snapshot_id:
+                    raise PipelineError('CONFIRMED_PART_INVALID', path.name)
+                taken.update(key for _, key in pairs)
+                self.seq = max(self.seq, record['seq'])
+        self.seen |= taken
+        return taken
+
+    def add(self, row):
+        key = row['observation_key']
+        if self.closed or key in self.seen:
+            return
+        self.seen.add(key)
+        self.pending.append([str(row['raw']['product_id']), key])
+        if len(self.pending) >= self.size:
+            self.flush()
+
+    def flush(self):
+        if not self.pending:
+            return
+        self.folder.mkdir(parents=True, exist_ok=True)
+        with waited_lock(self.state / 'confirmed.lock'):
+            # Under the lock: drop what a concurrent writer parted meanwhile and number after its parts.
+            taken = self.catch_up()
+            self.pending = [pair for pair in self.pending if pair[1] not in taken]
+            # Loaded meanwhile by another ingest: its final load already holds these keys.
+            if (self.state / LOADED_DIR / (self.snapshot_id + '.json')).exists():
+                self.closed, self.pending = True, []
+            if not self.pending:
+                return
+            pairs, seq = sorted(self.pending), self.seq + 1
+            keys = canonical(pairs).encode()
+            name = '%06d' % seq
+            # Keys first, record last: the tick reads a part only through its record.
+            atomic_bytes(self.folder / (name + '.keys.json'), keys)
+            atomic_json(self.folder / (name + '.json'), {
+                'schema_version': 1, 'snapshot_id': self.snapshot_id, 'seq': seq,
+                'collection_run_id': self.collection_run_id, 'target': self.target,
+                'target_fingerprint': self.fingerprint, 'keys': len(pairs),
+                'keys_sha256': hashlib.sha256(keys).hexdigest(), 'ingestion_run_id': self.run_id,
+                'created_at': now()})
+        self.seq, self.pending = seq, []
+        self.written += 1
+
+
+def ingest_options(state):
+    path = Path(state) / OPTIONS_FILE
+    if not path.exists():
+        return {}
+    value = read_json(path)
+    if not isinstance(value, dict) or any(k not in ('workers', 'confirmed_batch') or type(v) is not int or v < 0
+                                           for k, v in value.items()) or value.get('workers') == 0:
+        raise PipelineError('INGEST_OPTIONS_INVALID')
+    return value
 
 
 def main(argv, live=open_live):
@@ -181,6 +313,11 @@ def main(argv, live=open_live):
         cmd.add_argument('--state-dir', type=Path, required=True, help='스냅샷과 별도인 감사/리허설 디렉터리')
         cmd.add_argument('--config', type=Path, required=name == 'ingest')
         cmd.add_argument('--repair-raw', action='store_true', help='확인된 원천도 대조·복구. 정상 재개에서는 생략')
+        # The Master gate (pj3-ingest-run) passes no option, so the default is the server's value.
+        cmd.add_argument('--workers', type=int, default=None,
+                         help='동시에 처리할 관측 수(기본 %d, <state>/%s로 바꿀 수 있음). 관측마다 lease로 격리되며 결과·보고는 순서대로 합친다' % (INGEST_WORKERS, OPTIONS_FILE))
+        cmd.add_argument('--confirmed-batch', type=int, default=None,
+                         help='원천 확인 묶음 크기(기본 %d, 0이면 묶음 기록 안 함). ingest에서만 쓰인다' % CONFIRMED_BATCH)
     preflight = commands.add_parser('ingest-preflight', help='인프라 읽기 전용 확인. 객체·컬렉션 생성 없음')
     preflight.add_argument('--config', type=Path, required=True)
     args = parser.parse_args(argv)
@@ -223,12 +360,22 @@ def main(argv, live=open_live):
             else:
                 ledger, objects = live(settings, stack)
                 objects.preflight()
+            options = ingest_options(state)
+            workers = args.workers if args.workers is not None else options.get('workers', INGEST_WORKERS)
+            size = args.confirmed_batch if args.confirmed_batch is not None else options.get('confirmed_batch', CONFIRMED_BATCH)
+            if type(size) is not int or size < 0:
+                raise PipelineError('CONFIRMED_BATCH_INVALID')
+            # Parts are publishable, so only a real ingest of a completed run writes them (as with loaded).
+            parts = (ConfirmedParts(state, args.snapshot, settings.environment_id, settings.fingerprint, size)
+                     if mode == 'ingest' and size and run_checked(args.snapshot) else None)
             from ..legacy.runner import ingest
             result = ingest(args.snapshot, settings, ledger, objects, state / 'audit',
-                            progress=emit, repair_raw=args.repair_raw)
+                            progress=emit, repair_raw=args.repair_raw, workers=workers, confirmed=parts)
             # target names the store written to, so a caller marks a run loaded only for the one it means.
             final = {'mode': mode, 'target': settings.environment_id, 'target_fingerprint': settings.fingerprint,
                      'loaded': loaded(result, mode, run_checked(args.snapshot)), **result}
+            if parts is not None:
+                final['confirmed_parts'] = dict(written=parts.written, last_seq=parts.seq, closed=parts.closed)
             if final['loaded']:
                 record_loaded(state, args.snapshot, final)
             emit(final)

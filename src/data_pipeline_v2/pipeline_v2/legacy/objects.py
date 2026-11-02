@@ -21,7 +21,9 @@ class S3Objects:
         if client is None:
             import boto3
             from botocore.config import Config
-            options = dict(connect_timeout=5, read_timeout=30,
+            # The ingest runs observations on several threads (runner.ingest workers); keep a
+            # connection per thread instead of botocore's default pool of 10.
+            options = dict(connect_timeout=5, read_timeout=30, max_pool_connections=32,
                            retries={"total_max_attempts": 1, "mode": "standard"})
             extra = {}
             if credentials_file:

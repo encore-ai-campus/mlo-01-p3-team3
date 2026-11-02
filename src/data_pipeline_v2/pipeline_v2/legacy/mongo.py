@@ -39,9 +39,13 @@ class MongoLedger:
         from pymongo.write_concern import WriteConcern
         self.settings, self.owner = settings, str(uuid4())
         self.heartbeats, self.lost_leases = {}, set()
+        # Wire compression only (stored documents are unchanged): every observation reads its ~20KB
+        # registration several times. zstd when its module is installed, else the built-in zlib.
+        import importlib.util
+        compressors = ','.join((['zstd'] if importlib.util.find_spec('zstandard') else []) + ['zlib'])
         self.client = client or MongoClient(uri, replicaSet=settings.mongo_replica_set, retryWrites=False,
             tz_aware=True, appname="danawa-data-pipeline", connectTimeoutMS=5000,
-            serverSelectionTimeoutMS=5000, socketTimeoutMS=30000)
+            serverSelectionTimeoutMS=5000, socketTimeoutMS=30000, compressors=compressors)
         hello = self.client.admin.command("hello")
         if hello.get("setName") != settings.mongo_replica_set or len(hello.get("hosts", [])) != 3 or hello.get("arbiters"):
             self.client.close()
