@@ -143,6 +143,30 @@ def _link_image(source, read_stat, target):
         temp.unlink(missing_ok=True)
 
 
+def _link_input(source, target):
+    """Hard-link one run input file into the snapshot's input/ (same filesystem), else copy it.
+
+    Only for the files the collector writes whole and renames into place (product_raw.jsonl,
+    products.jsonl, run_report.json, gallery_report.json, media/products_with_local_images.jsonl;
+    crawler-optimization/run-storage.md option 3): a rewrite gives the path a new inode, so the linked
+    bytes never change. Append-only files (checkpoint_events.jsonl, media/image_downloads.jsonl) must
+    never come here. As with photos, v2 must not change a sealed input's bytes or mode in place.
+    The caller hashes the result against the hash taken before, so a path replaced in between is
+    refused (INPUT_CHANGED_DURING_COPY) whether it was linked or copied."""
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copyfile(source, target)
+        return False
+    if os.name != "nt":
+        descriptor = os.open(target, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    return True
+
+
 def _gallery(normal, media, media_root, build, budget=None):
     observed, acquired = normal.get("images") or [], (media or normal).get("images") or []
     if not isinstance(observed, list) or not isinstance(acquired, list) or len(observed) != len(acquired):
@@ -263,7 +287,7 @@ def prepare(export, destination, media_manifest=None, writer_held=False):
         build = work / "sealed"
         (build / "input").mkdir(parents=True)
         for name, path in files.items():
-            shutil.copyfile(path, build / "input" / name)
+            _link_input(path, build / "input" / name)
             if sha_file(build / "input" / name) != before[name]:
                 raise PipelineError("INPUT_CHANGED_DURING_COPY")
         reports = {name: read_json(build / "input" / name) for name in files if name.endswith("report.json")}

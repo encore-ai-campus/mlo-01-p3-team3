@@ -73,6 +73,8 @@ class SnapshotLinkTest(unittest.TestCase):
         real_link = os.link
 
         def swap_then_link(source, temp):
+            if '.tmp-' not in Path(temp).name:
+                return real_link(source, temp)  # a run input file, not a photo
             # The collector renamed a different file into place between the read and the link.
             other = Path(source).with_name('other')
             other.write_bytes(png('blue'))
@@ -118,6 +120,52 @@ class SnapshotLinkTest(unittest.TestCase):
         self.assertEqual(len(images), 1)  # every fixture photo has the same bytes
         sealed = [i['object_key'] for r in rows(self.root / 'snap/observations.jsonl') for i in r['images']]
         self.assertEqual(set(sealed), {images[0].relative_to(self.root / 'snap').as_posix()})
+
+    def input_pairs(self, snapshot):
+        pairs = {'product_raw.jsonl': self.export / 'product_raw.jsonl',
+                 'products.jsonl': self.export / 'products.jsonl', 'media_manifest.jsonl': self.media}
+        for name in ('run_report.json', 'gallery_report.json'):
+            if (self.export / name).is_file():
+                pairs[name] = self.export / name
+        return {snapshot / 'input' / name: source for name, source in pairs.items()}
+
+    def test_run_inputs_are_linked_and_a_replaced_source_leaves_the_sealed_copy(self):
+        prepare(self.export, self.root / 'snap', self.media)
+        pairs = self.input_pairs(self.root / 'snap')
+        for sealed, source in pairs.items():
+            self.assertEqual(os.stat(sealed).st_ino, os.stat(source).st_ino, sealed.name)
+        # The collector rewrites a whole file under a temporary name and renames it into place.
+        raw = self.export / 'product_raw.jsonl'
+        sealed_bytes = (self.root / 'snap/input/product_raw.jsonl').read_bytes()
+        other = raw.with_name('product_raw.jsonl.tmp')
+        other.write_bytes(sealed_bytes + b'\n')
+        os.replace(other, raw)
+        self.assertEqual((self.root / 'snap/input/product_raw.jsonl').read_bytes(), sealed_bytes)
+        verify(self.root / 'snap')
+
+    def test_run_inputs_fall_back_to_copies_with_the_same_seal(self):
+        linked = prepare(self.export, self.root / 'linked', self.media)
+        with mock.patch.object(snap.os, 'link', side_effect=OSError(18, 'EXDEV')):
+            copied = prepare(self.export, self.root / 'copied', self.media)
+        for sealed in self.input_pairs(self.root / 'copied'):
+            self.assertEqual(os.stat(sealed).st_nlink, 1, sealed.name)
+        self.assertEqual(linked['snapshot_id'], copied['snapshot_id'])
+
+    def test_an_input_replaced_between_hash_and_link_is_refused(self):
+        real_link = os.link
+
+        def replace_then_link(source, target):
+            if Path(source).name == 'products.jsonl':
+                other = Path(source).with_name('products.jsonl.tmp')
+                other.write_bytes(Path(source).read_bytes() + b'\n')
+                os.replace(other, source)
+            return real_link(source, target)
+
+        with mock.patch.object(snap.os, 'link', side_effect=replace_then_link):
+            with self.assertRaises(PipelineError) as raised:
+                prepare(self.export, self.root / 'snap', self.media)
+        self.assertEqual(raised.exception.args[0], 'INPUT_CHANGED_DURING_COPY')
+        self.assertFalse((self.root / 'snap').exists())
 
 
 if __name__ == '__main__':
