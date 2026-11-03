@@ -4,6 +4,8 @@
 
 2026-10-18 설계 계약. 필수 컬럼·관계는 `publication/schema.py`의 `document-publication-v2`, `sql/publication_reference_v2.sql`, 게시 writer·계획·읽기 전용 audit에 구현했다. 기존 DB 확장은 별도 적용/롤백 SQL을 사용하며 [스키마 반영·인수 가이드](../../src/data_pipeline/docs/mysql_schema_rollout.md)를 따른다. 코드 구현·격리 검증과 실제 운영 DB 적용·업무 게시·추천 어댑터 인수는 구분한다.
 
+2026-11-04: 상품 이미지 이용 승인(RECOMMENDATION·EMBEDDING 일괄 승인)은 게시가 아니라 별도 정책 적용 작업이 쓴다. 기준은 [이미지 이용 승인](14-product-image-usage.md)을 따른다.
+
 [데이터 모델](03-data-model.md) · [상품 속성 사전](data-dictionary/02-products.md#gold-게시-필수-확장-컬럼) · [게시 실행](../../src/data_pipeline/docs/mysql_publication.md)
 
 ## 1. 기준과 책임
