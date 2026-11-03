@@ -443,8 +443,11 @@ class DeltaVectors:
         meta = self.rows.get(row['embedding_id'])
         ref = parsed(row['vector_ref_json'])
         m = self.manifest
+        # Append-only store: a row keeps the version it was first written at (mapping written_version);
+        # single-version exports have no written_version and require the export's own version.
         if (not meta or meta['image_checksum'] != row['image_checksum']
-                or ref.get('embedding_id') != row['embedding_id'] or ref.get('version') != m['delta_version']
+                or ref.get('embedding_id') != row['embedding_id']
+                or ref.get('version') != meta.get('written_version', m['delta_version'])
                 or ref.get('table') != 'silver.product_image_vectors' or ref.get('path') != m['delta_path']):
             raise ServerCatalogError('VECTOR_REFERENCE_MISMATCH')
         vector = self.vectors[meta['row']]
@@ -504,7 +507,8 @@ def export_snapshot(source, vectors, objects, output):
                 raise ServerCatalogError('PUBLICATION_NOT_COMPLETE')
             plans.add(plan_id)
         ref = parsed(row['vector_ref_json'])
-        if row['embedding_id'] not in vectors.rows or ref.get('version') != m['delta_version']:
+        meta = vectors.rows.get(row['embedding_id'])
+        if meta is None or ref.get('path') != m['delta_path'] or ref.get('version') != meta.get('written_version', m['delta_version']):
             continue  # A historical embedding outside the fixed export is not a candidate.
         vectors.vector(row)  # Corrupt or mismatched vectors must fail, not disappear.
         if row['image_uuid'] in chosen:
@@ -581,7 +585,8 @@ def registration_plan(source, vectors):
         registry_id = uuid5(NAMESPACE_URL, CONTRACT + ':' + image['asset_id'] + ':' + meta['embedding_id']).hex
         record = dict(id=registry_id, asset_id=image['asset_id'], image_checksum=image['image_checksum'],
             model_version=m['model_version'], preprocessing_version=m['preprocessing_version'], dimension=m['dimension'],
-            vector_ref_json=dict(table='silver.product_image_vectors', path=m['delta_path'], version=m['delta_version'],
+            vector_ref_json=dict(table='silver.product_image_vectors', path=m['delta_path'],
+                                 version=meta.get('written_version', m['delta_version']),
                                  embedding_id=meta['embedding_id']), status='READY', created_at=created_at)
         if image['asset_id'] in records and records[image['asset_id']] != record:
             raise ServerCatalogError('ASSET_VECTOR_IDENTITY_CONFLICT')

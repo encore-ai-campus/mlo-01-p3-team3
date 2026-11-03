@@ -71,6 +71,38 @@ $cfg = "<develop>\src\interior_recommender\sample\server_connection\local-mysql.
 
 v2 게시와의 간극(2026-11-03 코드 기준): 서비스 스키마에는 추천기가 읽는 컬럼이 모두 있다. 그러나 v2 게시는 `recommendation_ready=0`, `gold_recommendation_approved=0`으로 쓰고, 이용 승인 JSON에 `decision=APPROVED`·`evidence_ref`가 없다. `product_embeddings`·`search_index_versions`도 채우지 않는다. 링크 관측 `evidence_json`의 `expires_at`도 확인이 필요하다. 상품 이미지 `object_key`가 Garage 어댑터가 요구하는 `images/sha256/<2>/<sha>.<ext>` 형식인지도 서버에서 확인해야 한다.
 
+## 상품 임베딩·인덱스 배치 (`catalog.index_batch`)
+
+2026-11-04. 설계상 광고 서버의 "상품 임베딩 준비 Consumer"와 "인덱스 관리 프로세스"가 할 일을, 광고 서버 배포 전까지 추천 쪽 배치 명령 하나로 한다. Kafka Consumer로 감싸는 것은 후속이다. 외부 API를 부르지 않는다.
+
+1. 읽기(읽기 전용 snapshot): 상품 ACTIVE·`catalog_ready`·이미지 active·자산 AVAILABLE이고 `usage_review_json`과 `usage_policy_json`이 **둘 다** EMBEDDING 범위 승인인 연결, 같은 모델 계약의 `product_embeddings`, scope의 ACTIVE 인덱스. 승인된 연결이 하나라도 있는 자산을 한 번만 임베딩한다. `recommendation_ready`는 요구하지 않는다(위 운영 전 조건 3).
+2. 계획: 벡터 ID는 `sha256(canonical([checksum, 모델, 전처리, 차원]))`(`local_seed`와 같다). ACTIVE 인덱스가 같은 벡터 저장소의 버전이면 그 벡터를 재사용하고 새 이미지만 임베딩한다. 아니면 전부 임베딩한다. 대상 집합과 등록 행이 그대로면 `UP_TO_DATE`로 아무것도 쓰지 않는다.
+3. 벡터 파일: 설정 `vector_store: {root, uri}`의 `root/v000001/`처럼 버전 폴더를 새로 만든다. 형식은 `DeltaVectors`가 읽는 `delta-image-vectors-export-v1`이고 `delta_path`는 `uri`다. 임시 폴더에 다 쓴 뒤 이름을 바꾸므로 반쯤 쓴 버전은 보이지 않는다. 저장소는 추가만 한다. 벡터는 처음 쓰인 버전을 mapping의 `written_version`과 `vector_ref_json.version`에 남기고 이후 버전에도 그대로 들어간다. `DeltaVectors`는 이 값이 같을 때만 받는다(`written_version`이 없는 단일 버전 export는 종전처럼 export 버전과 같아야 한다).
+4. 쓰기(한 트랜잭션): scope의 ACTIVE 행을 `FOR UPDATE`로 잠그고 계획 때와 같은지 확인한다. 이어 `product_embeddings`를 INSERT 또는 UPDATE(같은 자산의 기존 행은 새 저장소를 가리키게 갱신)한다. 새 `search_index_versions` 행을 넣고 기존 ACTIVE를 RETIRED, 새 행을 ACTIVE로 바꾼다. 다른 테이블은 쓰지 않는다. 인덱스 ID는 벡터 export manifest의 checksum으로 정해진다.
+5. 중단·재실행: 임베딩 중 끊기면 DB와 저장소는 그대로다. 파일을 쓴 뒤 커밋 전에 끊기면 다음 실행이 같은 버전 폴더를 검증해 그대로 쓰고 커밋만 한다. 다른 내용의 같은 버전 폴더는 `VECTOR_STORE_VERSION_CONFLICT`로 거부한다. 강제 종료로 남은 `.build-*` 임시 폴더는 쓰이지 않으므로 지워도 된다.
+
+전용 쓰기 계정(설계 07-ad-server의 별도 계정 원칙). 비밀번호는 보호 설정 파일에만 둔다.
+
+```sql
+CREATE USER 'pj3_index_batch'@'<배치 실행 호스트>' IDENTIFIED BY '<보호 설정에만 기록>' REQUIRE SSL;
+GRANT SELECT ON pj3_products.* TO 'pj3_index_batch'@'<배치 실행 호스트>';
+GRANT INSERT, UPDATE ON pj3_products.product_embeddings TO 'pj3_index_batch'@'<배치 실행 호스트>';
+GRANT INSERT, UPDATE ON pj3_products.search_index_versions TO 'pj3_index_batch'@'<배치 실행 호스트>';
+```
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path src).Path; $env:HF_HUB_OFFLINE = "1"; $env:AI_EMBEDDING_THREADS = "2"
+<venv>\Scripts\python.exe -m interior_recommender.catalog.index_batch --config <쓰기 계정 설정> --dry-run
+<venv>\Scripts\python.exe -m interior_recommender.catalog.index_batch --config <쓰기 계정 설정> --batch-size 32
+<venv>\Scripts\python.exe -m interior_recommender.catalog.server export --config <읽기 설정> --vectors <root>\v<버전>\manifest.json --output <새 카탈로그 폴더>
+```
+
+처리량(이 PC, 2스레드, `--batch-size 32`, 원본 최대 변 550px): 1,278장 78.5초(초당 약 16장). 단건 처리 기준으로 앞서 적은 초당 4.3장보다 빠르다. 2 vCPU VM은 측정 전이며, 서비스 상품 이미지 1만 장이면 이 PC 기준 약 11분, 초당 4.3장이면 약 40분이다. 모델 가중치는 `HF_HOME`에서 읽으며 오프라인 VM은 `HF_HUB_OFFLINE=1`로 실행한다. 메모리는 묶음 크기에 비례하므로 RAM이 부족하면 `--batch-size`를 줄인다.
+
+로컬 검증(2026-11-04, `pj3_products_local`, 위 권한만 가진 `pj3_index_local` 계정): 90초 강제 종료 후 DB·저장소 무변경 → 전체 실행 `ACTIVATED`(1,278 등록 갱신, 기존 seed 인덱스 RETIRED) → 재실행 `UP_TO_DATE` → 벡터가 기존 스냅샷과 최대 2.7e-7 차이 → check·export(1,216개 상품) → 순위·LiveGuard·링크 확인. 기존 `catalog-clip-v1`은 인덱스가 바뀌어 LiveGuard가 거부하므로 새 export `data/local-mysql/catalog-index-v1`을 쓴다. 배치가 쓴 행에는 seed 표시가 없어서 `local_seed` 재실행은 거부된다(로컬 DB를 비운 뒤 다시 시드).
+
+남은 것: Spark가 이 저장소를 Delta `silver.product_image_vectors`로 적재하는 경로(현재 `vector_ref_json.table` 이름만 같고 실제 Delta가 아니다), 승인에서 빠진 이미지의 등록 행 정리(새 export에서 빠져 추천되지 않지만 행은 READY로 남는다), Gold `recommendation_ready` 재평가(파이프라인 담당).
+
 ## 확인한 상태와 구현 범위
 
 - Spark 서비스 계정에서 Garage를 조회하고 `s3a://pj3-data/silver/product_image_vectors`를 생성했다. 2026-10-19 03:00 KST 별도 Spark 재조회에서 신규 이미지 1개의 768차원 벡터와 Delta version 1을 검증했다. 실제 API 호출 1회, 신규 적재 1행이다. 기존 검증 Delta를 운영 입력으로 바꾸지 않았다.
@@ -110,6 +142,7 @@ flowchart TD
 | `product_pipeline.embedding_table`, `run_embedding_table.py` | 독립 임베딩 테이블 조회/생성, 명시적 import/export CLI |
 | `product_pipeline.embedding_vectors` | float32/L2·결정적 ID·내용 hash 검증, 100행 insert-only MERGE, 고정 version NPY export |
 | `product_pipeline.garage_embeddings`, `run_garage_embeddings.py` | Garage 원본 검사, 승인한 기존 결과 재사용, 단일 키 REST 임베딩, 성공 응답 보존, 짧은 Spark 배치 적재, 첫 429에서 중단 |
+| `interior_recommender.catalog.index_batch` | 승인 이미지 로컬 임베딩, 버전 벡터 저장소, `product_embeddings` 등록과 ACTIVE 인덱스 전환(한 트랜잭션) |
 | `ProductIndex.load/rank`, `LiveGuard` | 서버 카탈로그의 현재 상품/이미지/임베딩/활성 인덱스를 재조회. 실패를 추천 없음으로 숨기지 않음 |
 
 Delta 테이블은 기존 Silver 8개 테이블·Gold 고정 입력 집합과 분리한다. 기존 공통 Silver 스키마에 vector 컬럼을 추가하지 않는다. 쓰기는 같은 `pipeline_ops.pipeline_writer_leases`와 **정확히 같은 Silver root URI**를 잠그는 MongoLease를 사용한다. 다른 Driver와 잠금 namespace를 분리해 우회하지 않는다. Spark 종료를 확인하지 못하면 잠금을 자동 회수하지 않는다.
@@ -137,7 +170,7 @@ Delta 행은 `embedding_id`, 선택적 `asset_id`, `image_checksum`, `preprocess
 2. 현재 상품 ACTIVE, 파일 AVAILABLE, 서비스 이미지 active, 범위별 이용 승인과 근거를 확인한다. `OWNER_REVIEW_REQUIRED`는 승인이 아니다. 신규 게시 이미지 inactive를 코드로 활성화하지 않는다.
 3. 이미지 준비/벡터 등록은 **EMBEDDING** 범위 승인을 요구한다. 초기 대상에는 `recommendation_ready`를 요구하지 않는다. 해당 값은 임베딩/인덱스가 없으면 false일 수 있다.
 4. 추천 노출에는 **RECOMMENDATION** 범위의 현재 이미지 검수와 자산 이용 승인을 모두 요구한다. `scope` 또는 `scopes` + `decision=APPROVED` + `evidence_ref`, 선택적 valid_from/expires_at 형식을 명시적으로 검사한다. 다른 형식은 자동 승인하지 않고 어댑터 계약을 인수해야 한다.
-5. 등록안은 `product_embeddings` READY 행과 `search_index_versions` READY 후보를 **출력만** 한다. 실제 등록·scope별 단일 ACTIVE 전환은 별도 승인 작업이다. 이어 Gold의 기존 담당 embeddings 입력에 확인한 참조/활성 인덱스 근거를 공급해 재평가·게시해야 한다. `recommendation_ready`를 임의 UPDATE하지 않는다.
+5. `registration-plan`은 `product_embeddings` READY 행과 `search_index_versions` READY 후보를 **출력만** 한다. 실제 등록·scope별 단일 ACTIVE 전환은 전용 쓰기 계정으로 [임베딩·인덱스 배치](#상품-임베딩인덱스-배치-catalogindex_batch)가 한다. 이어 Gold의 기존 담당 embeddings 입력에 확인한 참조/활성 인덱스 근거를 공급해 재평가·게시해야 한다. `recommendation_ready`를 임의 UPDATE하지 않는다.
 6. 추천 export는 현재 추천 준비·활성·승인과 완료 게시, 활성 인덱스 manifest의 `vector_export_checksum`을 확인한다. 이 checksum은 벡터 export manifest를 `catalog.server.canonical`로 직렬화한 SHA256이다. MySQL의 vector_ref는 논리 table, 물리 path, 고정 version, Delta embedding_id를 포함한다.
 7. 반환 후보는 현재 메타데이터 hash·자산/상품/벡터 대응과 활성 인덱스를 다시 확인한다. 달라졌으면 `CURRENT_PRODUCT_OR_INDEX_CHANGED` 등으로 실패하고 새 snapshot을 준비한다. 클릭은 저장 URL로 바로 이동하지 않고 현재 URL·Gold 링크 준비 상태·마지막 COMPARISON 관측의 만료도 확인한다. 실시간 외부 페이지 존재/판매처 구매 검증을 대신한 것은 아니다.
 8. 선택형 미리보기는 **GENERATION_REFERENCE** 범위도 별도로 요구한다. 선택 시점과 외부 생성 요청 준비 시점에 현재 상태를 검사한다. 추천 승인으로 생성 이용 범위를 대신하지 않는다.
