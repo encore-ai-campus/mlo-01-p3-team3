@@ -67,7 +67,7 @@ $cfg = "<develop>\src\interior_recommender\sample\server_connection\local-mysql.
 <venv>\Scripts\python.exe -m interior_recommender.catalog.server export --config $cfg --vectors data\local-mysql\vector-export-clip-v1\manifest.json --output data\local-mysql\catalog-clip-v1
 ```
 
-`src/demo_sketchon`의 웹·워커는 `INTERIOR_RECOMMENDER_PRODUCTS=data\local-mysql\catalog-clip-v1\products.json`, `INTERIOR_CATALOG_SERVER_CONFIG=$cfg`로 실행한다. 추천 결과·링크 클릭마다 LiveGuard가 로컬 MySQL을 다시 조회한다. 서버가 복구되면 접속 설정만 서비스 DB(TLS)로 바꾼다. 다만 아래 v2 게시 간극이 해소되기 전에는 서비스 DB에서 추천 후보가 0개다.
+위 시드·export는 처음 한 번의 절차다. 지금 로컬 DB는 [임베딩·인덱스 배치](#상품-임베딩인덱스-배치-catalogindex_batch)로 인덱스를 다시 활성화했으므로 `catalog-clip-v1`은 LiveGuard가 거부한다. `src/demo_sketchon`의 웹·워커는 배치 뒤 export한 `INTERIOR_RECOMMENDER_PRODUCTS=data\local-mysql\catalog-index-v1\products.json`, `INTERIOR_CATALOG_SERVER_CONFIG=$cfg`로 실행한다. 배치로 인덱스가 바뀔 때마다 다시 export하고 웹·워커를 재시작한다. 추천 결과·링크 클릭마다 LiveGuard가 로컬 MySQL을 다시 조회한다. 서버가 복구되면 접속 설정만 서비스 DB(TLS)로 바꾼다. 다만 아래 v2 게시 간극이 해소되기 전에는 서비스 DB에서 추천 후보가 0개다.
 
 v2 게시와의 간극(2026-11-03 코드 기준): 서비스 스키마에는 추천기가 읽는 컬럼이 모두 있다. 그러나 v2 게시는 `recommendation_ready=0`, `gold_recommendation_approved=0`으로 쓰고, 이용 승인 JSON에 `decision=APPROVED`·`evidence_ref`가 없다. `product_embeddings`·`search_index_versions`도 채우지 않는다. 링크 관측 `evidence_json`의 `expires_at`도 확인이 필요하다. 상품 이미지 `object_key`가 Garage 어댑터가 요구하는 `images/sha256/<2>/<sha>.<ext>` 형식인지도 서버에서 확인해야 한다.
 
