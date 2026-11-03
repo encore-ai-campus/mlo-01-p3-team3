@@ -20,9 +20,9 @@ CONTEXT_VERSION = "direct-context-v3"
 
 class RankingPolicy(Contract):
     version: Literal["weighted-content-v1", "weighted-content-v2", "interior-content-v3"] = RANKING_VERSION
-    similarity_weight: float = Field(default=.85, ge=0, le=1, allow_inf_nan=False)
-    color_weight: float = Field(default=.15, ge=0, le=1, allow_inf_nan=False)
-    room_weight: float = Field(default=.2, ge=0, le=1, allow_inf_nan=False)
+    similarity_weight: float = Field(default=.95, ge=0, le=1, allow_inf_nan=False)
+    color_weight: float = Field(default=.05, ge=0, le=1, allow_inf_nan=False)
+    room_weight: float = Field(default=.05, ge=0, le=1, allow_inf_nan=False)
     interior_version: Literal["room-compatibility-v1"] = INTERIOR_VERSION
     room_feature_weights: dict[str, float] = Field(default_factory=lambda: dict(FEATURE_WEIGHTS))
     palette_family_affinity: float = Field(default=.7, ge=0, le=1, allow_inf_nan=False)
