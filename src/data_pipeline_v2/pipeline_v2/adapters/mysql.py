@@ -7,8 +7,11 @@ from pipeline_v2.legacy.publication.schema import TABLES, PRIMARY, UNIQUE, FKS
 from ..domain.contracts import canonical, digest, Invalid
 
 
-USED=('categories','products','assets','product_images','offers','offer_snapshots',
-    'pipeline_product_versions','pipeline_publications','pipeline_publication_staging','product_link_observations')
+# Retired tables (docs/publication-storage-cleanup.md): pipeline_publication_staging (no body copy, §3.1)
+# and offer_snapshots (price history lives only in Silver, §3.2). They may stay in the database;
+# publication neither reads nor writes them and preflight no longer checks them.
+USED=('categories','products','assets','product_images','offers',
+    'pipeline_product_versions','pipeline_publications','product_link_observations')
 
 
 class DirectMySQL(MySQL):

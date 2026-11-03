@@ -334,7 +334,9 @@ def product_pass(rows, context):
                    dumps(dict(reason='PRODUCT_HISTORY_LIMIT',observations=len(chosen),bytes=size)))
             continue
         for _, row_key, payload, _ in chosen:
-            yield ('silver', row_key, product, '')
+            # The record hash of the normalized row Gold relies on (normalized_history's record_hash):
+            # the job's Silver retention list (spark_batch, docs/publication-storage-cleanup.md §3.2).
+            yield ('silver', row_key, product, sha(payload))
         if chosen:
             output = gold(product, [v[3]['normalized_json'] for v in chosen], policy_hash, context['policy'].get('gold',{}),
                 sorted(retracted) if retracted else None, layout)

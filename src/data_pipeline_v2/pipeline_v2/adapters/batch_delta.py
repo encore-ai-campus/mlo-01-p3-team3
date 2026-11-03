@@ -370,6 +370,21 @@ class BatchDelta:
         if frame.count() != proof['count'] or frame.filter(F.sha2('payload_json',256) != F.col('record_hash')).limit(1).count():
             raise Invalid('DELTA_STAGE_PROOF_CHANGED')
 
+    def retention_missing(self, proof):
+        """Products of a Silver retention snapshot (row_key = normalized identity, payload_json = its
+        record hash) whose identities are not all in normalized_history with that same hash. Only
+        the two key columns of the touched buckets are read."""
+        from pyspark.sql import functions as F
+        wanted = self.load(proof).select('row_key','product_key',F.col('payload_json').alias('_hash'))
+        path = self._path('normalized_history')
+        with self._step('history.normalized_history.retention_check'):
+            if self._exists(path):
+                buckets = [r[0] for r in wanted.select(self.bucket('product_key')).distinct().collect()]
+                stored = self.spark.read.format('delta').load(path).filter(F.col('bucket').isin(buckets)).select(
+                    'row_key',F.col('record_hash').alias('_hash'))
+                wanted = wanted.join(stored,['row_key','_hash'],'left_anti')
+            return sorted({r[0] for r in wanted.select('product_key').distinct().collect()})
+
     def digest_rows(self, frame):
         """Order-independent hash of (row_key, record_hash) computed on Executors, one small result."""
         from pyspark.sql import functions as F

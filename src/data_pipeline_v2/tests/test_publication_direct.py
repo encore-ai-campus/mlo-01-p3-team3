@@ -52,6 +52,50 @@ class DirectSQLTests(unittest.TestCase):
         db.rows['assets'][0]['checksum']='changed'
         with self.assertRaisesRegex(Invalid,'READBACK_CHANGED'):engine.publisher.audit(delivery,receipt)
 
+    def test_publication_stores_no_body_copy_and_a_rerun_audits_without_one(self):
+        engine,db=self.sql_engine();self.assertEqual(self.finish(engine)['status'],'COMPLETED')
+        self.assertEqual(db.rows['pipeline_publication_staging'],[])
+        key=engine._index(engine.state.scope('initial'),0)[0]
+        delivery=read(engine.state.root/'jobs'/key/'delivery.json')
+        delivery['product']=engine.processor.materialize(delivery['gold'])
+        receipt=engine.state.job(key)['publication']
+        engine.publisher.audit(delivery,receipt)
+        # A rerun of the completed plan returns the same receipt, still without a copy.
+        self.assertEqual(engine.publisher.publish(delivery),receipt)
+        self.assertEqual(db.rows['pipeline_publication_staging'],[])
+        changed=copy.deepcopy(delivery);changed['product']['display_name']='다른 이름'
+        with self.assertRaisesRegex(Invalid,'PUBLICATION_PLAN_CONFLICT'):engine.publisher.publish(changed)
+        # The audit ties the rebuilt delivery to the stored plan hash.
+        db.rows['pipeline_publications'][0]['plan_hash']='0'*64
+        with self.assertRaisesRegex(Invalid,'SQL_PUBLICATION_AUDIT_FAILED'):engine.publisher.audit(delivery,receipt)
+
+    def test_price_history_is_not_written_and_retired_proof_records_are_skipped(self):
+        from pipeline_v2.adapters.sql_audit import verify_service
+        engine,db=self.sql_engine();self.assertEqual(self.finish(engine)['status'],'COMPLETED')
+        self.assertEqual(db.rows['offer_snapshots'],[])
+        records=json.loads(db.rows['pipeline_publications'][0]['gold_versions_json'])['service_rows']
+        self.assertNotIn('offer_snapshots',{r['table'] for r in records})
+        # A completion proof written before the change names price history rows; once they are
+        # truncated the proof still verifies, and the other rows are still checked.
+        earlier=records+[dict(table='offer_snapshots',identity=dict(snapshot_key='direct-price:x'),hash='0'*64)]
+        verify_service(db,earlier)
+        db.rows['products'][0]['manufacturer']='changed'
+        with self.assertRaisesRegex(Invalid,'READBACK_CHANGED'):verify_service(db,earlier)
+
+    def test_offers_keep_the_current_price_without_price_history_rows(self):
+        from datetime import datetime
+        publisher=MySQLPublisher(dict(target_id='test',database='test'));db=MemoryDB()
+        at='2026-10-18T00:00:00.000Z';raw='r'*24
+        group=dict(source_code='danawa',source_product_id='1',retracted_raw_document_ids=[],
+            offers=[dict(identity=dict(offer_key='o1',source_seller_id='s',source_offer_id='so',option_key='k'),
+                price=dict(observed_at=at,amount='1000',raw_document_id=raw,condition_json='{}'))],
+            # Every confirmed seller observation used to become an offer_snapshots row.
+            price_observations=[dict(offer_key='o1',raw_document_id=raw,amount=a,currency='KRW',numeric_status='CONFIRMED',
+                condition_fingerprint='c'+a,condition_json='{}',observed_at=at) for a in ('1000','1200')])
+        with db.transaction():publisher._offers(db,dict(id='p'*32),group,'{}',datetime(2026,10,18))
+        self.assertEqual([(r['offer_key'],r['price_amount']) for r in db.rows['offers']],[('o1',1000)])
+        self.assertEqual(db.rows['offer_snapshots'],[])
+
     def test_sql_response_loss_reuses_transaction_and_schema_check(self):
         engine,db=self.sql_engine();engine.tick('initial')
         publish=engine.publisher.publish

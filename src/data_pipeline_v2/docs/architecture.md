@@ -25,7 +25,7 @@
 4. 101관측인 한 상품도 100+1 페이지로 정제하고, 부모 상품의 전체 이력으로 Gold를 한 번 만든다. 설정된 이력 행/바이트 한도를 넘으면 `BLOCKED_HISTORY_LIMIT`이다. 임의로 앞 100개만 게시하거나 품질 보류 완료로 바꾸지 않는다. 다른 부모 상품은 계속 처리할 수 있다.
 5. Gold 필수 출력의 키·해시를 확인한 뒤에만 Gold receipt를 쓴다. 이어서 불변 delivery manifest와 active 인덱스를 저장한 뒤 진행 커서를 전진한다. 인계 직전 장애는 기존 Gold를 대조해 재사용한다.
 6. 게시가 다음 tick에서 active 작업을 처리한다. 원천 revision과 현재 상품 작업이 바뀌면 이전 인계를 `SUPERSEDED`로 남기고 게시하지 않는다. 새 입력은 새 scope로 잡아야 하며 이전 scope를 완료로 위장하지 않는다.
-7. MySQL은 불변 staging과 서비스 반영을 별도 트랜잭션으로 처리한다. 서비스 결과와 완료 증거는 같은 트랜잭션이다. 응답이 유실되면 같은 plan ID의 저장 결과를 확인한다. 스키마 사전 검사는 필요한 10테이블을 총 6조회로 확인하고 세션당 최대 100상품/60초 범위에서 재사용한다. 검수 guard·임베딩·검색 활성화 테이블은 이 검사의 필수 입력이 아니다.
+7. MySQL은 게시 계획 기록(`pipeline_publications`의 `STAGED` 행과 묶음 해시 `plan_hash`)과 서비스 반영을 별도 트랜잭션으로 처리한다. 같은 plan ID에 다른 묶음이 오면 `plan_hash`로 거부한다. 묶음 사본(`pipeline_publication_staging`)과 가격 이력(`offer_snapshots`)은 쓰지 않는다([게시 저장 정리 설계](publication-storage-cleanup.md) §3.1~3.2). 가격 이력은 Silver `normalized_history`의 가격 관측만 기록으로 남는다. 서비스 결과와 완료 증거는 같은 트랜잭션이다. 응답이 유실되면 같은 plan ID의 저장 결과를 확인한다. 스키마 사전 검사는 필요한 8테이블을 총 6조회로 확인하고 세션당 최대 100상품/60초 범위에서 재사용한다. 검수 guard·임베딩·검색 활성화 테이블은 이 검사의 필수 입력이 아니다.
 
 게시 재시도 대기 중에도 다음 정제 묶음을 허용하되, 기본 대기 high=3/low=1, 보존 바이트·여유 디스크 상한을 적용한다. 대기 큐가 무한히 커지지 않는다. MySQL 네트워크/선별된 일시 오류는 최대 3회 재시도하고, 증거 변조·영구 오류는 차단한다. 무결성 오류는 계속 쓰지 않고 실패를 드러낸다.
 
@@ -39,7 +39,7 @@
 
 새 Gold의 물리 테이블은 `gold_catalog/images/offers/attributes/links/prices/quality`, Silver는 기존 파서의 관측 테이블을 `silver_` 접두사로 저장한다. 각 저장 행은 `row_key`, `product_key`, `payload_json`, `record_hash`이며 기존 v1 테이블 스키마와 다르다. Delta proof는 테이블·고정 버전·키/해시·대상을 묶는다. 세션 검증 캐시는 4,096 proof로 제한한다. 물리 파일 스캔량은 Spark 실행 계획과 파일 계측으로 별도 확인해야 한다.
 
-MySQL 출처 JSON `schema_version=3`은 `plan_id`, `product_key`, `source_refs`, 정책 해시, 보존 출처 목록을 가진다. `pipeline_publications.gold_versions_json`은 고정 Gold proof, 결과, 서비스 행 읽기 대조 해시를 가진다. 현재 상품의 baseline이 해당 게시일 때 실제 상품·이미지·asset·판매·가격 이력·링크 값을 다시 읽어 대조한다. 이후 게시로 대체된 과거 완료는 불변 staging/proof를 검사하며 그 과거 값이 지금도 현재 값이라고 주장하지 않는다.
+MySQL 출처 JSON `schema_version=3`은 `plan_id`, `product_key`, `source_refs`, 정책 해시, 보존 출처 목록을 가진다. `pipeline_publications.gold_versions_json`은 고정 Gold proof, 결과, 서비스 행 읽기 대조 해시를 가진다. 현재 상품의 baseline이 해당 게시일 때 실제 상품·이미지·asset·판매·링크 값을 다시 읽어 대조한다. 전환 이전 완료 증거에 남은 `offer_snapshots` 기록은 퇴역 테이블로 건너뛴다. 이후 게시로 대체된 과거 완료는 `batch-audit`가 고정 버전의 Gold Delta에서 delivery를 다시 만들어 `plan_hash`와 Gold proof를 대조하며, 그 과거 값이 지금도 현재 값이라고 주장하지 않는다. 그래서 감사할 수 있는 기간만큼 Gold Delta의 해당 버전 파일과 로그를 보존해야 한다(VACUUM·로그 보존 기간을 바꿀 때 먼저 정한다).
 
 ## 운영 불변 조건
 
@@ -71,8 +71,11 @@ scope 완료는 봉인된 **해당 상품 전체**의 Gold·게시 증거로 계
 |---|---|---|
 | `input_index` | 관측별 이벤트·의존 정보·revision (원문 없음), bucket 16 분할 | Bronze, 원문보다 먼저 |
 | `input_raw` | 승인된 원문, 받은 job별 파티션 | 게시 뒤 `finalize()`. job은 이 커밋 뒤에 `COMPLETED` |
-| `normalized_history` | 정규화 결과(정책 identity 키), 다음 배치의 재사용 캐시 | 게시 뒤 `finalize()`, 저장 키 대조 후 추가. 같은 프로세스가 아니면(재시도·수리) 상품 패스 뒤 바로 |
+| `normalized_history` | 정규화 결과(정책 identity 키). 가격 이력의 유일한 기록이며 다음 배치가 재사용한다 | 게시 뒤 `finalize()`, 저장 키 대조 후 추가. 같은 프로세스가 아니면(재시도·수리) 상품 패스 뒤 바로 |
 | `runs/<job>/gold`, `silver_holds` | 배치 출력 | 상품 패스 뒤 |
+| `runs/<job>/silver_retention` | Gold가 기댄 정규화 행의 identity와 record hash(보존 목록) | 상품 패스 뒤, Gold와 함께 |
+
+- **Silver 보존 확인**([게시 저장 정리 설계](publication-storage-cleanup.md) §3.2). job은 보존 목록의 모든 행이 `normalized_history`에 같은 hash로 있을 때만 `COMPLETED`가 된다. `finalize()`가 확인하고 불변 기록 `stage[job,'silver_retention']`(`retention_contract=1`, 목록 proof, 확인 방식)을 남긴다. 같은 프로세스가 그 행을 직접 추가했으면 조회 없이 `IN_PROCESS`로 기록하고, 아니면 두 키 열만 읽어 대조한다(`KEY_LOOKUP`). 빠진 행이 있으면 `finalize()`(게시 lock)는 정규화 행을 쓰지 않고 `SILVER_RETENTION_PENDING`으로 멈춘다. 복구 추가가 처리 writer의 추가와 겹치지 않도록, 복구는 `batch-work`(`all`·`process`)가 처리 lock 아래에서 `GOLD_COMMITTED` job에 대해서만 한다. 원문을 먼저 채운 뒤 그 상품들을 job의 고정 입력(`input_pin`)과 정책으로 다시 정규화해 채운다(`RECOVERED`). 쓰기 권한이 없는 프로세스는 거기서도 멈춘다. `batch-audit`는 이 기록과 목록을 다시 대조한다. 보존 목록이 없는 Gold(전환 이전 job)는 확인 대상이 아니다.
 
 - Silver·Gold는 `product_key` 셔플 한 번 뒤 Executor의 상품 함수(`adapters/spark_product.py`)가 계산한다. native Gold(`spark_gold.py`)와 payload가 같음을 `test_spark_batch.py`가 확인한다.
 - 이력이 있는 상품 키는 별도 테이블 없이 `input_index`에서 얻는다. 단일 writer가 시작할 때 상품 키 열을 한 번 읽어 메모리에 두고, 배치의 이력 커밋이 끝난 뒤에만 그 상품을 더한다. 이력이 없던 상품은 이력 테이블을 읽지 않고 이번 job의 캐시된 색인 행만 쓴다. 정책이 바뀌어 정규화를 다시 할 관측은 상품 패스가 원문 부족을 알리고, 그 원문의 job 파티션만 읽어 해당 상품을 다시 계산한다.
@@ -121,7 +124,7 @@ Outbox 대조와 Kafka 발행은 이벤트마다 원격 호출하지 않고 `out
 
 ### 원천 철회와 재계산
 
-`batch-retract`는 원천 버전 하나를 철회 원장에 남긴다. 이후 모든 Silver는 그 버전을 제외한다. `batch-repair`는 지정 상품의 보존된 이력만으로 Silver·Gold를 다시 만든다. 정규화 결과는 재사용하므로 원천 본문을 다시 읽지 않는다. 남은 근거가 있으면 다시 계산한 값을 게시한다. 이때 MySQL에서는 철회된 버전의 필드 근거·출처·속성·이미지 연결을 비활성화하고, 버전 fence는 철회로 낮아진 최신 시각을 허용한다. 남은 근거가 없으면 상품을 `INACTIVE`/`SOURCE_RETRACTED`로 숨긴다. 철회 결과를 계산한 뒤 새 관측이 먼저 게시됐을 수 있으므로, 게시 시점에 현재 버전의 출처에 철회 대상이 아닌 근거가 남아 있으면 숨기지 않고 `LAST_GOOD_RETAINED`로 둔다. 일부만 철회한 재계산도 같은 원칙이다. 철회는 제거하는 근거만큼만 최신성 기준을 낮추므로, 입력의 최신 관측 시각이 현재 게시본의 **철회되지 않은 근거** 중 최신 시각보다 오래되면 `LAST_GOOD_RETAINED`로 두고 최신 게시본을 되돌리지 않는다. 행과 이력은 지우지 않는다. 가격 이력(`offer_snapshots`)과 과거 링크 관측 행은 철회 표시 열이 없어 그대로 남는다. 개인정보 삭제 요청은 이 철회와 다른 절차다.
+`batch-retract`는 원천 버전 하나를 철회 원장에 남긴다. 이후 모든 Silver는 그 버전을 제외한다. `batch-repair`는 지정 상품의 보존된 이력만으로 Silver·Gold를 다시 만든다. 정규화 결과는 재사용하므로 원천 본문을 다시 읽지 않는다. 남은 근거가 있으면 다시 계산한 값을 게시한다. 이때 MySQL에서는 철회된 버전의 필드 근거·출처·속성·이미지 연결을 비활성화하고, 버전 fence는 철회로 낮아진 최신 시각을 허용한다. 남은 근거가 없으면 상품을 `INACTIVE`/`SOURCE_RETRACTED`로 숨긴다. 철회 결과를 계산한 뒤 새 관측이 먼저 게시됐을 수 있으므로, 게시 시점에 현재 버전의 출처에 철회 대상이 아닌 근거가 남아 있으면 숨기지 않고 `LAST_GOOD_RETAINED`로 둔다. 일부만 철회한 재계산도 같은 원칙이다. 철회는 제거하는 근거만큼만 최신성 기준을 낮추므로, 입력의 최신 관측 시각이 현재 게시본의 **철회되지 않은 근거** 중 최신 시각보다 오래되면 `LAST_GOOD_RETAINED`로 두고 최신 게시본을 되돌리지 않는다. 행과 이력은 지우지 않는다. 과거 링크 관측 행은 철회 표시 열이 없어 그대로 남는다. 가격 이력은 MySQL에 쓰지 않고 Silver에만 남으며, 이미 저장된 Silver 행은 철회해도 지우지 않는다(이후 정규화에서 제외된다). 개인정보 삭제 요청은 이 철회와 다른 절차다.
 
 ### 격리와 보존
 

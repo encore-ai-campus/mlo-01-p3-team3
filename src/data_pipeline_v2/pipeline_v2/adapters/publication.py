@@ -97,18 +97,6 @@ def identity(db, absent, table, key, values):
     return db.identity(table,key,values)
 
 
-def offer_prices(group):
-    """Stable seller observations of the selected offers, kept as price history."""
-    identities={o['identity']['offer_key'] for o in group['offers']}
-    return [p for p in group['price_observations'] if p.get('offer_key') in identities
-            and p['currency']=='KRW' and p['numeric_status']=='CONFIRMED']
-
-
-def price_snapshot_key(price):
-    return 'direct-price:'+digest(dict(offer=price['offer_key'],raw=price['raw_document_id'],
-        condition=price['condition_fingerprint'],amount=price['amount']))
-
-
 class StaleInput(Invalid):
     pass
 
@@ -147,11 +135,10 @@ class MySQLPublisher:
           with db.transaction():
             record,_=db.identity('pipeline_publications',dict(plan_id=key),dict(plan_hash=body_hash,
                 status='STAGED',gold_versions_json=canonical(dict(contract_version=3,proofs=delivery['gold']['proofs'])),product_count=1,completed_at=None))
+            # plan_hash is the whole delivery's hash, so a different body under the same plan id is
+            # refused here. No body copy is stored: the Gold Delta version the delivery came from is the
+            # immutable source an audit rebuilds it from (docs/publication-storage-cleanup.md §3.1).
             if record['plan_hash']!=body_hash:raise Invalid('PUBLICATION_PLAN_CONFLICT')
-            prior=db.get('pipeline_publication_staging',dict(plan_id=key,product_key=group['product_key']))
-            if prior and prior['body_hash']!=body_hash:raise Invalid('PUBLICATION_STAGING_CONFLICT')
-            if not prior:db.identity('pipeline_publication_staging',dict(plan_id=key,product_key=group['product_key']),
-                dict(body_hash=body_hash,body_json=canonical(group)))
             self.fence()
         with self._stage('mysql.service_transaction',scope_id,key):
           with db.transaction():
@@ -175,7 +162,7 @@ class MySQLPublisher:
         return receipt
 
     def publish_many(self, deliveries):
-        """One bounded staging/service pair, with keyed prefetch and per-product atomic relations."""
+        """One bounded plan/service pair, with keyed prefetch and per-product atomic relations."""
         if not deliveries:
             return []
         if len(deliveries) > 100:
@@ -192,7 +179,6 @@ class MySQLPublisher:
                 try:
                     with db.transaction():
                         db.prefetch('pipeline_publications',[dict(plan_id=d['job_id']) for d in ordered])
-                        db.prefetch('pipeline_publication_staging',[dict(plan_id=d['job_id'],product_key=d['product_key']) for d in ordered])
                         for delivery in ordered:
                             key,group = delivery['job_id'],delivery['product']
                             body_hash = digest(group)
@@ -200,12 +186,6 @@ class MySQLPublisher:
                                 status='STAGED',gold_versions_json=canonical(dict(contract_version=3,proofs=delivery['gold']['proofs'])),product_count=1,completed_at=None))
                             if record['plan_hash'] != body_hash:
                                 raise Invalid('PUBLICATION_PLAN_CONFLICT')
-                            prior = db.get('pipeline_publication_staging',dict(plan_id=key,product_key=group['product_key']))
-                            if prior and prior['body_hash'] != body_hash:
-                                raise Invalid('PUBLICATION_STAGING_CONFLICT')
-                            if not prior:
-                                db.identity('pipeline_publication_staging',dict(plan_id=key,product_key=group['product_key']),
-                                    dict(body_hash=body_hash,body_json=canonical(group)))
                         self.fence()
                     break
                 except Invalid as exc:
@@ -224,7 +204,6 @@ class MySQLPublisher:
                         db.prefetch('categories',[dict(id=UUID(g['category_id']).hex) for g in ready])
                         db.prefetch('assets',[dict(bucket=i['bucket'],object_key=i['object_key']) for g in ready for i in g['images']])
                         db.prefetch('offers',[dict(offer_key=o['identity']['offer_key']) for g in ready for o in g['offers']])
-                        db.prefetch('offer_snapshots',[dict(snapshot_key=price_snapshot_key(p)) for g in ready for p in offer_prices(g)])
                         at = db.one('SELECT UTC_TIMESTAMP(3) AS stamp')['stamp']
                         done = []
                         for delivery in ordered:
@@ -392,7 +371,7 @@ class MySQLPublisher:
         if images:db.update('products',dict(id=product['id']),dict(representative_image_id=images[0]))
         if retracted:
             self._deactivate_images(db,product,retracted,at,keep=images)
-        with self._stage('mysql.offer_and_price_rows',getattr(self,'_active_scope','sql-projection'),key):
+        with self._stage('mysql.offer_rows',getattr(self,'_active_scope','sql-projection'),key):
             self._offers(db,product,group,reference,at)
         with self._stage('mysql.link_observation_rows',getattr(self,'_active_scope','sql-projection'),key):
             self._links(db,product,group,key,reference,at,absent=created)
@@ -417,16 +396,8 @@ class MySQLPublisher:
             if not created and (saved['collected_at']<observed or
                     saved['latest_raw_document_id'] in set(group.get('retracted_raw_document_ids') or [])):
                 db.update('offers',dict(id=saved['id']),{k:v for k,v in values.items() if k not in {'product_id','created_at'}})
-        # All stable seller observations survive as history, not just the selected current price.
-        for price in offer_prices(group):
-            offer=db.get('offers',dict(offer_key=price['offer_key']))
-            key=price_snapshot_key(price)
-            values=dict(offer_id=offer['id'],raw_document_id=price['raw_document_id'],price_amount=int(price['amount']),currency='KRW',
-                purchase_url=None,availability='UNKNOWN',collected_at=sql_time(price['observed_at']),pricing_terms_json=price['condition_json'],
-                gold_snapshot_ref_json=reference,created_at=at)
-            saved,created=db.identity('offer_snapshots',dict(snapshot_key=key),values)
-            if not created and any(saved[k]!=values[k] for k in ('offer_id','raw_document_id','price_amount','currency','pricing_terms_json')):
-                raise Invalid('PRICE_HISTORY_CONFLICT')
+        # Price history is not projected: Silver price_observations (normalized_history) is its only
+        # record (docs/publication-storage-cleanup.md §3.2). offer_snapshots is retired.
 
     def _deactivate_images(self, db, product, retracted, at, keep=()):
         for raw in sorted(retracted):
@@ -468,9 +439,9 @@ class MySQLPublisher:
         if receipt['job_id']!=delivery['job_id'] or receipt['product_hash']!=digest(delivery['product']):
             raise Invalid('SQL_RECEIPT_CHANGED')
         saved=db.get('pipeline_publications',dict(plan_id=delivery['job_id']),locking=False)
-        staged=db.get('pipeline_publication_staging',dict(plan_id=delivery['job_id'],product_key=delivery['product_key']),locking=False)
-        if (not saved or saved['status']!='COMPLETED' or saved['plan_hash']!=receipt['product_hash'] or not staged
-                or staged['body_hash']!=digest(delivery['product']) or digest(json.loads(staged['body_json']))!=staged['body_hash']
+        # The delivery is rebuilt from its Gold version by the caller; plan_hash ties it to this plan.
+        if (not saved or saved['status']!='COMPLETED' or saved['plan_hash']!=receipt['product_hash']
+                or saved['plan_hash']!=digest(delivery['product'])
                 or saved['id']!=receipt['publication_id']
                 or json.loads(saved['gold_versions_json']).get('resolution')!=receipt['resolution']
                 or json.loads(saved['gold_versions_json']).get('proofs')!=delivery['gold']['proofs']):

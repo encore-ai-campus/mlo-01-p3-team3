@@ -5,6 +5,10 @@ import json
 
 from ..domain.contracts import digest, Invalid
 
+# Tables publication no longer writes. Their records in earlier completion proofs are skipped, so
+# those proofs still verify once the rows are truncated (docs/publication-storage-cleanup.md §3.2).
+RETIRED = frozenset({'offer_snapshots'})
+
 
 def normalized(value):
     if isinstance(value,datetime):return value.isoformat(timespec='milliseconds')
@@ -31,10 +35,6 @@ def service_rows(db, group, key):
             raw_document_id=image['raw_document_id'],source_version=image['source_version']))
     offers={o['identity']['offer_key'] for o in group['offers']}
     for offer in sorted(offers):collect('offers',dict(offer_key=offer))
-    for price in group['price_observations']:
-        if price.get('offer_key') not in offers or price['currency']!='KRW' or price['numeric_status']!='CONFIRMED':continue
-        snapshot='direct-price:'+digest(dict(offer=price['offer_key'],raw=price['raw_document_id'],condition=price['condition_fingerprint'],amount=price['amount']))
-        collect('offer_snapshots',dict(snapshot_key=snapshot))
     for link in group['links']:
         collect('product_link_observations',dict(product_id=product['id'],link_observation_key=link['link_observation_key'],gold_evaluation_key=key))
     return result
@@ -57,20 +57,15 @@ def service_rows_many(db, items):
             found.update({(table,k):v for k,v in rows.items()})
         return found
 
-    def snapshots(group):
-        offers={o['identity']['offer_key'] for o in group['offers']}
-        return offers, [dict(snapshot_key='direct-price:'+digest(dict(offer=p['offer_key'],raw=p['raw_document_id'],
-            condition=p['condition_fingerprint'],amount=p['amount']))) for p in group['price_observations']
-            if p.get('offer_key') in offers and p['currency']=='KRW' and p['numeric_status']=='CONFIRMED']
+    def offers_of(group):
+        return {o['identity']['offer_key'] for o in group['offers']}
     first = {}
     for group, _ in items:
         first.setdefault('products',[]).append(dict(product_key=group['product_key']))
         first.setdefault('pipeline_product_versions',[]).append(dict(product_key=group['product_key']))
         for image in group['images']:
             first.setdefault('assets',[]).append(dict(bucket=image['bucket'],object_key=image['object_key']))
-        offers, snaps = snapshots(group)
-        first.setdefault('offers',[]).extend(dict(offer_key=o) for o in offers)
-        first.setdefault('offer_snapshots',[]).extend(snaps)
+        first.setdefault('offers',[]).extend(dict(offer_key=o) for o in offers_of(group))
     rows = fetch(first)
 
     def row(table, identity):
@@ -102,9 +97,7 @@ def service_rows_many(db, items):
             collect('product_images',dict(product_id=product_id,source_code=group['source_code'],
                 source_product_id=group['source_product_id'],image_variant=image['image_slot'],
                 raw_document_id=image['raw_document_id'],source_version=image['source_version']))
-        offers, snaps = snapshots(group)
-        for offer in sorted(offers):collect('offers',dict(offer_key=offer))
-        for snapshot in snaps:collect('offer_snapshots',snapshot)
+        for offer in sorted(offers_of(group)):collect('offers',dict(offer_key=offer))
         for link in group['links']:
             collect('product_link_observations',dict(product_id=product_id,link_observation_key=link['link_observation_key'],gold_evaluation_key=key))
         result.append(records)
@@ -113,5 +106,7 @@ def service_rows_many(db, items):
 
 def verify_service(db, records):
     for proof in records:
+        if proof['table'] in RETIRED:
+            continue
         actual=db.get(proof['table'],proof['identity'],locking=False)
         if actual is None or digest(normalized(actual))!=proof['hash']:raise Invalid('SQL_SERVICE_READBACK_CHANGED')

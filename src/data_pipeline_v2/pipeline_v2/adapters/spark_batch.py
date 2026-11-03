@@ -10,6 +10,10 @@ from ..domain.transform import related_policy, VERSION
 from .batch_local import classify, parse_observation, intake_metadata, pinned_inputs, METADATA_TABLES
 from .sources import reference
 
+# Silver retention (docs/publication-storage-cleanup.md §3.2): normalized_history is the only record
+# of price history, so a job closes only once every normalized row its Gold relied on is stored.
+RETENTION_CONTRACT = 1
+
 
 def open_store(config):
     from .batch_store import FileBatchStore, MongoBatchStore
@@ -129,6 +133,8 @@ class SparkBatchProcessor:
         self.spark = self.delta = None
         self.read_kafka = None
         self._handoff = self._cached = None
+        # Jobs whose normalized rows this process appended (or needed none): retained without a lookup.
+        self._retained = set()
 
     def _open(self):
         if self.spark is None:
@@ -375,6 +381,8 @@ class SparkBatchProcessor:
                 count = lambda kind:sum(n for (k,_),n in tally.items() if k == kind)
                 kind = lambda name:out.filter(F.col('kind') == name).drop('kind')
                 def normalized():
+                    # normalized_history is the Silver record (price history included), not a cache:
+                    # finalize() confirms every row Gold relied on is stored before the job closes.
                     with self.action('silver.normalize_and_commit',batch):
                         # One row per identity by construction; buckets are a subset of the products' buckets.
                         # The pass read every stored row of these products and emits only identities not
@@ -388,25 +396,34 @@ class SparkBatchProcessor:
                 # Three independent tables: their writes and commits overlap instead of queueing.
                 writes = dict(gold=gold_commit)
                 handoff = getattr(self,'_handoff',None)
-                if count('normalized') and handoff and handoff['job'] == key:
-                    # The normalization cache is not needed to publish: it is appended after
+                deferred_rows = bool(count('normalized') and handoff and handoff['job'] == key)
+                if deferred_rows:
+                    # Normalized rows are not needed to publish: they are appended after
                     # publication (finalize), so the Gold commit has the executors to itself. The
                     # absent claim still holds then: this process's next pass joins it first
                     # (_release_handoff), and a lost writer lease stays lost, so no other writer
-                    # can append in between. Losing it only means a later batch parses again.
+                    # can append in between. A lost append keeps the job open: finalize() then
+                    # finds the rows missing and normalizes them again (_confirm_retention).
                     handoff['normalized'] = deferred(lambda:delta.append_history('normalized_history',kind('normalized'),
                         unique=dict(keys=count('normalized'),buckets=shared.get('buckets') or [],absent=True)))
                 elif count('normalized'):
                     writes['normalized'] = normalized
                 if count('hold'):
                     writes['holds'] = lambda:delta.snapshot(key,'silver_holds',kind('hold'))
+                if count('silver'):
+                    # Identities and record hashes of every normalized row Gold relies on, new or reused.
+                    writes['retention'] = lambda:delta.snapshot(key,'silver_retention',kind('silver'))
                 done = concurrently(writes)
                 proof, outputs = done['gold'], {k:v for k,v in done.items() if k == 'holds'}
+                if not deferred_rows:
+                    # Its new rows were appended above and the reused ones were read from the table.
+                    self._retained.add(key)
             finally:
                 frame.unpersist()
             silver = dict(proofs=list(outputs.values()),outputs=outputs,counts=dict(valid=count('silver'),
                 quality_hold=count('hold'),history_limit=tally.get(('hold','PRODUCT_HISTORY_LIMIT'),0),
-                products=count('policy'),withdrawn=count('withdrawn')))
+                products=count('policy'),withdrawn=count('withdrawn')),
+                retention=dict(retention_contract=RETENTION_CONTRACT,keys=count('silver'),proof=done.get('retention')))
             outcomes = {label.lower():n for (k,label),n in tally.items() if k == 'gold'}
             return dict(format=2,proofs=[proof],output=proof,gold_version=digest([proof]),input_hash=job['event_set_hash'],
                 rule_version=VERSION,counts=dict(products=proof['count'],**outcomes),silver=silver)
@@ -577,11 +594,112 @@ class SparkBatchProcessor:
             self._complete_raw(job,None,bronze['counts']['accepted'])
 
     def finalize(self, job):
-        """Before a job is marked complete: its raw commit (deferred past publication, which does
-        not need it) is durable. A worker that did not run Bronze checks and completes it."""
-        if job['kind'] == 'REPAIR':
-            return
+        """Before a job is marked complete: its raw commit and its normalized rows (both deferred
+        past publication, which needs neither) are durable. A worker that did not run Bronze checks
+        and completes the raw; the Silver retention is confirmed (and recovered) for every job."""
         self._open()
+        if job['kind'] != 'REPAIR':
+            self._finish_raw(job)
+        # Confirm only: a recovery appends normalized rows, which only the process writer may do.
+        self._confirm_retention(job,recover=False)
+
+    def complete_retention(self, job):
+        """Writer-side, under the runner's process lock: confirm, and recover, a job's Silver
+        retention (a finalize that reported SILVER_RETENTION_PENDING). This process's own pending
+        appends for the job run first, so a recovery never races them."""
+        self._open()
+        handoff = getattr(self,'_handoff',None)
+        if handoff and handoff['job'] == job['job_id'] and job['kind'] != 'REPAIR':
+            self._finish_raw(job)
+        self._confirm_retention(job,recover=True)
+
+    def _confirm_retention(self, job, recover):
+        """Record that every normalized row the job's Gold relied on is in normalized_history with
+        the same record hash. Jobs whose Gold predates the retention contract carry no list."""
+        key = job['job_id']
+        if self.store.get('stage',[key,'silver_retention']):
+            return
+        gold = self.store.get('stage',[key,'gold'])
+        retention = ((gold or {}).get('silver') or {}).get('retention')
+        if not retention:
+            return
+        retained = getattr(self,'_retained',set())
+        method = 'IN_PROCESS'
+        if retention['proof'] and key not in retained:
+            method = 'KEY_LOOKUP'
+            missing = self.delta.retention_missing(retention['proof'])
+            if missing:
+                if not recover or not getattr(self.server_lake,'writable',True):
+                    raise Invalid('SILVER_RETENTION_PENDING')
+                # The pass normalizes from this job's raw: make it whole first.
+                self.complete_raw(job)
+                with self.action('silver.retention_recovery',job['crawl_batch_id']):
+                    self._renormalize(job,missing)
+                method = 'RECOVERED'
+                if self.delta.retention_missing(retention['proof']):
+                    raise Invalid('SILVER_RETENTION_INCOMPLETE')
+        record = seal(dict(stage='silver_retention',status='COMPLETE',job_id=key,
+            retention_contract=retention['retention_contract'],keys=retention['keys'],proof=retention['proof'],
+            method=method,confirmed_at=stamp()))
+        try:
+            self.store.put('stage',[key,'silver_retention'],record)
+        except Invalid as exc:
+            # A process and a publish worker may confirm the same job at once under different locks;
+            # their records differ only in method and time. The one already stored stands when it
+            # confirms the same retention list.
+            if exc.args[0] not in {'IMMUTABLE_BATCH_RECORD_CONFLICT','IMMUTABLE_FILE_CONFLICT'}:
+                raise
+            stored = self.store.get('stage',[key,'silver_retention']) or {}
+            same = ('status','job_id','retention_contract','keys','proof')
+            if any(stored.get(name) != record.get(name) for name in same):
+                raise
+        retained.discard(key)
+
+    def _renormalize(self, job, products):
+        """Normalize again, and store, the missing rows of these products: the same pass over the
+        job's pinned input (earlier Bronze jobs and retractions) under the job's policy, which the
+        runner checked is the current one. Older raw is read only where the pass reports it."""
+        from pyspark.sql import functions as F
+        from .spark_product import product_pass
+        spark, delta, key = self.spark, self.delta, job['job_id']
+        pin = pinned_inputs(self.store, key)
+        allowed = pin['bronze_jobs'] + [key]
+        wanted = set(products)
+        retractions = {}
+        for product, raw in pin['retractions']:
+            if product in wanted:
+                retractions.setdefault(product,[]).append(raw)
+        context = dict(job_id=key,policy=self.policy,store_config=self.store_config,retractions=retractions,
+            limits=dict(history_observations=self.limits.history_observations,history_bytes=self.limits.history_bytes))
+        frame = spark.createDataFrame([(p,) for p in sorted(wanted)],'product_key string')
+        shared = {}
+        base = delta.history('input_index',frame,shared).filter(F.get_json_object('payload_json','$.origin_job').isin(allowed)).select(
+            'product_key',F.lit(0).alias('kind'),'row_key','payload_json').unionByName(
+            delta.history('normalized_history',frame,shared).select('product_key',F.lit(1).alias('kind'),'row_key','payload_json'))
+        own = delta.raw([] if job['kind'] == 'REPAIR' else [key]).join(frame,'product_key','left_semi').select(
+            'product_key',F.lit(2).alias('kind'),'row_key','payload_json')
+
+        def run(raw):
+            rows = base.unionByName(raw).repartition(self.limits.spark_partitions,'product_key').sortWithinPartitions(
+                'product_key','kind','row_key')
+            return spark.createDataFrame(rows.rdd.mapPartitions(lambda part:product_pass(part,context)),
+                'kind string,row_key string,product_key string,payload_json string').persist()
+        out = run(own)
+        try:
+            missing = out.filter(F.col('kind') == 'missing').select('row_key','payload_json').collect()
+            if missing:
+                extra = delta.raw({r['payload_json'] for r in missing},{r['row_key'] for r in missing})
+                out.unpersist()
+                out = run(own.unionByName(extra.join(frame,'product_key','left_semi').select(
+                    'product_key',F.lit(2).alias('kind'),'row_key','payload_json')))
+                if out.filter(F.col('kind') == 'missing').limit(1).count():
+                    raise Invalid('IMMUTABLE_SOURCE_UNAVAILABLE')
+            # Keyed append with the stored-key check: rows another job stored meanwhile are skipped.
+            delta.append_history('normalized_history',out.filter(F.col('kind') == 'normalized').drop('kind'))
+        finally:
+            out.unpersist()
+
+    def _finish_raw(self, job):
         handoff = getattr(self,'_handoff',None)
         if handoff and handoff['job'] == job['job_id']:
             try:
@@ -591,9 +709,11 @@ class SparkBatchProcessor:
             finally:
                 self._release_handoff()
             if isinstance(done.get('normalized'),BaseException):
-                # A failed cache append keeps the job open; a retry without this process's
-                # cache only completes the raw (the normalization is redone by a later batch).
+                # A failed append keeps the job open; a retry finds the rows missing and
+                # normalizes them again before the job closes (_confirm_retention).
                 raise done['normalized']
+            if 'normalized' in done:
+                getattr(self,'_retained',set()).add(job['job_id'])
             if not isinstance(done['commit'],BaseException):
                 return
         bronze = self.store.get('stage',[job['job_id'],'bronze'])
@@ -663,6 +783,15 @@ class SparkBatchProcessor:
             amount += size
         if chunk:
             yield chunk
+
+    def audit_retention(self, retention):
+        """The job's retention list is unchanged and every row it names is still stored."""
+        if not retention.get('proof'):
+            return
+        self._open()
+        self.delta.audit(retention['proof'])
+        if self.delta.retention_missing(retention['proof']):
+            raise Invalid('SILVER_RETENTION_CHANGED')
 
     def audit(self,stage):
         self._open()

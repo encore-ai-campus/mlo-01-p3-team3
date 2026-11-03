@@ -239,12 +239,17 @@ class BatchRunner:
                 if phase in {'all','process'} and job['status'] == 'QUEUED':
                     with self.lock('process'):
                         job, processed = self._process(key), True
-                if phase == 'process' and job['status'] == 'GOLD_COMMITTED' and not processed and hasattr(self.processor,'complete_raw'):
+                if phase in {'all','process'} and job['status'] == 'GOLD_COMMITTED' and not processed:
                     # A writer run of a processed job completes a raw commit a publish-only worker
                     # could not (RAW_COMMIT_PENDING); a no-op when the raw is whole. Not for a job
                     # this call just processed: its raw commit waits for publication (finalize).
+                    # Likewise its Silver retention (SILVER_RETENTION_PENDING): a recovery appends
+                    # normalized rows, so it runs only here, under the process writer's lock.
                     with self.lock('process'):
-                        self.processor.complete_raw(job)
+                        if phase == 'process' and hasattr(self.processor,'complete_raw'):
+                            self.processor.complete_raw(job)
+                        if hasattr(self.processor,'complete_retention'):
+                            self.processor.complete_retention(job)
                 if phase in {'all','publish'} and job['status'] == 'GOLD_COMMITTED':
                     with self.lock('publish'):
                         job = self._publish(key)
@@ -420,6 +425,7 @@ class BatchRunner:
             saved = self.store.get('stage',[key,name])
             if saved:
                 self.processor.audit(verified(saved))
+        self._audit_retention(key,job)
         published = self.store.get('stage',[key,'publication'])
         if published:
             verified(published)
@@ -445,6 +451,26 @@ class BatchRunner:
                 if pending:
                     raise Invalid('PUBLICATION_DELIVERY_NOT_IN_GOLD')
         return dict(status='AUDIT_OK',job_id=key,crawl_batch_id=job['crawl_batch_id'])
+
+    def _audit_retention(self, key, job):
+        """A job whose Gold names a Silver retention list closes only with its confirmation, and the
+        rows it names are still stored. A Gold written before the contract has no list: its format
+        marks it as an earlier job (docs/publication-storage-cleanup.md §3.2)."""
+        gold = self.store.get('stage',[key,'gold'])
+        retention = ((gold or {}).get('silver') or {}).get('retention')
+        if not retention:
+            return
+        confirmed = self.store.get('stage',[key,'silver_retention'])
+        if confirmed is None:
+            if job['status'] == 'COMPLETED':
+                raise Invalid('SILVER_RETENTION_UNCONFIRMED')
+            # Still open: its rows may be appended only at finalize.
+            return
+        verified(confirmed)
+        if (confirmed['proof'],confirmed['keys']) != (retention['proof'],retention['keys']):
+            raise Invalid('SILVER_RETENTION_CHANGED')
+        if hasattr(self.processor,'audit_retention'):
+            self.processor.audit_retention(retention)
 
     def retention_purge(self, now=None):
         """Quarantine raw expires first, de-identified metadata later. Normal raw is untouched."""

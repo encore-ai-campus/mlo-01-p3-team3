@@ -1,6 +1,6 @@
 # 게시 사본 정리와 가격 이력의 Silver 단일 보관 설계 (2026-11-03)
 
-상태: 설계안이며 아직 구현하지 않았다. 코드 근거는 `feature/#42`의 작업 트리를 기준으로 한다.
+상태: 구현했다(§7에 설계와 달라진 점). 아래 2장의 줄 번호는 설계 당시 `feature/#42` 작업 트리 기준이다.
 
 ## 1. 배경
 
@@ -207,3 +207,30 @@ AGENTS.md의 계층별 단위 테스트 방침을 따른다. MySQL은 가짜 DB�
   - 평소 경로에는 보존 확인 키 조회가 하나 늘어난다. 측정해서 비용을 기록한다.
   - 기존 완료 job은 전환 이전 목록으로 구분한다(§3.2-4).
 - **실제 크기**: 두 테이블이 서비스 DB에서 차지하는 실제 크기는 서버가 복구되면 측정해 이 문서에 덧붙인다.
+
+## 7. 구현 (2026-11-03)
+
+세 단계로 나눠 구현했다. 단계마다 따로 배포할 수 있다.
+
+| 단계 | 바뀐 곳 | 배포 조건 |
+|---|---|---|
+| A. 게시 사본 미저장 (§3.1) | `adapters/publication.py`(사본 쓰기·미리 읽기·감사 조건 제거, 감사는 `plan_hash`와 Gold proof 대조), `adapters/mysql.py`(`USED`에서 제외) | 단독 배포 가능 |
+| B. Silver 보존 확인 (§3.2-4) | `adapters/spark_product.py`, `adapters/spark_batch.py`, `adapters/batch_delta.py`, `application/batch.py` | 단독 배포 가능. 배포할 때 `GOLD_COMMITTED` job이 없어야 한다(아래 4) |
+| C. 가격 이력 제거 (§3.2-1~3) | `adapters/publication.py`(`offer_snapshots` 쓰기·미리 읽기 제거), `adapters/sql_audit.py`(대조 목록에서 제외, `RETIRED` 건너뛰기), `adapters/mysql.py`(`USED`에서 제외) | B와 함께 또는 B 뒤에만 |
+
+설계와 달라진 점은 다음과 같다.
+
+1. **보존 목록은 Delta 단계 스냅샷이다.** 저장소 기록을 청크로 나누는 대신, Gold를 쓸 때 함께 `runs/<job>/silver_retention`(행: 정규화 identity, 상품 키, record hash)을 쓴다. 그 proof는 Gold 단계 기록의 `silver.retention`(`retention_contract=1`, 행 수, proof)에 들어간다. Gold 기록과 같은 시점에 확정되므로 불변 기록을 덧붙이지 않는다. 확인 기록 `stage[job,'silver_retention']`은 이 proof와 행 수, 확인 방식을 담는다.
+2. **목록의 범위는 Gold가 실제로 기댄 행이다.** 상품 패스가 Gold 계산에 고른 정규화 행(원천 문서마다 최신 이미지 revision의 `VALID` 행)이며, 새로 만든 행과 재사용한 행을 모두 포함한다. 상품 패스의 `silver` 행이 그 행의 record hash를 함께 내보내도록 바꿨다(이전에는 빈 값). 품질 보류 행과 대체된 revision 행은 Gold와 가격 이력 어느 쪽에도 쓰이지 않아 넣지 않았다.
+3. **같은 프로세스가 행을 직접 추가한 job은 조회하지 않는다.** 게시 뒤 미룬 추가가 성공했거나 상품 패스와 함께 추가했으면 `IN_PROCESS`로 기록한다. 재사용 행은 그 패스가 표에서 읽은 행이므로 이미 저장돼 있다. 다른 프로세스가 마무리하면 보존 목록 버킷의 키 두 열(`row_key`, `record_hash`)만 읽어 대조한다(`KEY_LOOKUP`). 평소 경로의 추가 비용은 보존 목록 스냅샷 쓰기 한 번(Gold 커밋과 동시에 실행)뿐이다. `batch-audit`는 언제나 키 조회로 대조한다.
+4. **전환 이전 job은 Gold 기록 형식으로 구분한다.** 별도의 전환 이전 job 목록을 두지 않았다. Gold 단계 기록은 봉인된 불변 기록이고 새 코드는 언제나 `silver.retention`을 쓰므로, 이 필드가 없는 Gold는 이전 코드가 쓴 것이다. 그래서 이전 코드로 Gold까지 만들고 새 코드로 마무리하는 job은 확인 없이 닫힌다. B를 배포할 때 `GOLD_COMMITTED`·`PUBLISHING` job이 없게 하거나, 있으면 그 job의 정규화 행이 있는지 따로 확인한다.
+5. **복구 경로.** 빠진 행이 있으면 writer가 해당 상품만 job의 `input_pin`(앞선 Bronze job과 철회 목록)과 현재 정책(runner가 job의 정책과 같은지 이미 확인)으로 상품 패스를 다시 돌려 정규화 행을 채운다. 원문은 이 job의 파티션을 먼저 읽고, 패스가 부족하다고 알린 원문만 그 job 파티션에서 더 읽는다. 추가는 저장 키 대조를 거친다. 복구는 정규화 행을 추가하므로 처리 writer만, 처리 lock 아래에서 한다. 게시 lock 아래에서 도는 `finalize()`가 그 자리에서 추가하면, 같은 상품을 처리하는 다른 job의 추가(저장 키 대조를 건너뛰는 absent 추가)와 겹쳐 같은 identity가 두 번 저장될 수 있기 때문이다(Codex 검토 지적). 그래서 `finalize()`는 확인만 하고 빠지면 `SILVER_RETENTION_PENDING`으로 멈춘다. job은 `RECOVERY_REQUIRED`가 되고, `batch-recover` 뒤 `batch-work`(`all`·`process`)가 처리 lock 아래 `complete_retention`으로 이 프로세스의 미룬 추가를 먼저 마치고, 원문을 채운 뒤 복구한다. 쓰기 권한이 없는 프로세스는 거기서도 멈춘다.
+6. **Python 단일 프로세스 경로(`LocalBatchProcessor`)는 바꾸지 않았다.** 이 경로는 정규화 결과를 Gold보다 먼저 원장에 저장하므로 미룬 추가가 없다. 보존 목록도 없어 확인 대상이 아니다.
+7. **legacy 계약 기록(`legacy/publication/schema.py`의 `TABLES`·`dispositions()`)은 그대로 두었다.** 직접 게시 경로는 이 정의를 쓰지 않는다.
+
+테스트는 다음과 같다.
+
+- A: `test_publication_direct.DirectSQLTests.test_publication_stores_no_body_copy_and_a_rerun_audits_without_one`(사본 없음, 재실행 영수증 동일, 같은 plan ID 다른 내용 거부, `plan_hash` 변조 감사 실패), `test_batch_redesign`의 MySQL 묶음 경로 2개(사본 없이 감사 통과), `test_adapters`(사전 검사 대상에서 제외).
+- B: `test_spark_finalize_unit.RetentionTests`·`RunnerRetentionAuditTests`(가짜 저장소·Delta: 같은 프로세스 확인, 다른 프로세스 조회, `finalize()`는 추가하지 않고 writer가 복구, writer가 자기 미룬 추가를 먼저 실행, 게시 전용 중단, 복구 뒤에도 빠짐, 미룬 추가 실패 후 writer 복구, 계약 이전 Gold, 수리 job, 감사 조건), `test_spark_pipeline`(로컬 Spark와 메모리 Delta: 미룬 추가 유실 → 복구 뒤 완료·감사 통과, 보존 행 삭제 시 감사 실패, 같은 프로세스 확인).
+- C: `test_publication_direct`의 판매처 현재가만 쓰고 가격 이력 행이 없는지, 이전 완료 증거의 `offer_snapshots` 기록 건너뛰기와 다른 행 변조 검출, `test_adapters`.
+- 실제 Delta에서의 `retention_missing`(버킷 필터와 두 열 대조)은 `test_spark_delta`(delta-spark 필요)에서 확인하지 못했다. 서버 측정에서 1000건 적재 뒤 `batch-audit`로 확인한다.

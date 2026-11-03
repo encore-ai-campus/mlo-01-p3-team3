@@ -92,6 +92,8 @@ class AdapterTests(unittest.TestCase):
             calls.append((sql,args))
             self.assertNotIn('pipeline_publication_guards',args)
             self.assertNotIn('search_index_versions',args)
+            self.assertNotIn('pipeline_publication_staging',args)
+            self.assertNotIn('offer_snapshots',args)
             if 'information_schema.TABLES' in sql:return [dict(tab=t,engine='InnoDB') for t in USED]
             if 'information_schema.COLUMNS' in sql:return copy.deepcopy(columns)
             if 'information_schema.STATISTICS' in sql:return copy.deepcopy(indexes)

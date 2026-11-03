@@ -106,6 +106,10 @@ class MemoryDelta(BatchDelta):
         verified(proof)
         return self._frame(self.tables[proof['path']])
 
+    def retention_missing(self, proof):
+        stored = {(r[0],r[3]) for r in self.tables.get(self._path('normalized_history'),[])}
+        return sorted({r[1] for r in self.tables[proof['path']] if (r[0],r[2]) not in stored})
+
     def metadata(self, name, job_id):
         from pyspark.sql import functions as F
         path = self._path(name)
@@ -239,6 +243,50 @@ class SparkFinitePipelineTests(unittest.TestCase):
         self.assertEqual(report['status'],'COMPLETED')
         # The retry read the fixed range again and stored exactly the accepted raw.
         self.assertEqual(len(delta.tables[delta._path('input_raw')]),report['stages']['bronze']['counts']['accepted'])
+
+    def test_a_lost_normalized_append_is_normalized_again_before_the_job_closes(self):
+        from unittest.mock import patch
+        delta = self.processor.delta
+        path = delta._path('normalized_history')
+        original = type(delta).append_history
+        def broken(self, name, frame, unique=None):
+            # The pass's own append (absent claim); the recovery's keyed append is not affected.
+            if name == 'normalized_history' and (unique or {}).get('absent'):
+                raise Invalid('NORMALIZED_APPEND_FAILED')
+            return original(self,name,frame,unique)
+        with patch.object(type(delta),'append_history',broken):
+            job = self.batch('spark-retention',self.items+[self.old,self.new])
+            with self.assertRaisesRegex(Invalid,'NORMALIZED_APPEND_FAILED'):
+                self.runner.work(job)
+        self.assertEqual(self.processor.store.get('job',job)['status'],'RECOVERY_REQUIRED')
+        self.assertFalse(delta.tables.get(path))
+        self.assertIsNone(self.processor.store.get('stage',[job,'silver_retention']))
+        # A fresh process (no cached pass) closes the job only after storing the rows again.
+        self.processor._handoff = self.processor._cached = None
+        self.processor._retained = set()
+        self.runner.recover(job,'test process stopped')
+        report = self.runner.work(job)
+        self.assertEqual(report['status'],'COMPLETED')
+        record = self.processor.store.get('stage',[job,'silver_retention'])
+        gold = self.processor.store.get('stage',[job,'gold'])
+        self.assertEqual((record['method'],record['keys']),('RECOVERED',report['stages']['silver']['counts']['valid']))
+        self.assertEqual(record['proof'],gold['silver']['retention']['proof'])
+        retained = delta.tables[gold['silver']['retention']['proof']['path']]
+        stored = {(r[0],r[3]) for r in delta.tables[path]}
+        self.assertTrue(retained)
+        self.assertTrue(all((r[0],r[2]) in stored for r in retained))
+        self.assertEqual(self.runner.audit(job)['status'],'AUDIT_OK')
+        # A retained row that disappears later fails the audit.
+        delta.tables[path] = [r for r in delta.tables[path] if r[0] != retained[0][0]]
+        with self.assertRaisesRegex(Invalid,'SILVER_RETENTION_CHANGED'):
+            self.runner.audit(job)
+
+    def test_a_job_that_appended_its_rows_is_confirmed_in_process(self):
+        job = self.batch('spark-retention-ok',self.items)
+        self.assertEqual(self.runner.work(job)['status'],'COMPLETED')
+        record = self.processor.store.get('stage',[job,'silver_retention'])
+        self.assertEqual(record['method'],'IN_PROCESS')
+        self.assertEqual(self.runner.audit(job)['status'],'AUDIT_OK')
 
     def test_a_failed_index_commit_registers_nothing_and_leaves_no_bronze_record(self):
         from unittest.mock import patch

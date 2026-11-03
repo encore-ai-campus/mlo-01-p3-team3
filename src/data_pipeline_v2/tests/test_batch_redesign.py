@@ -478,6 +478,10 @@ class RedesignContractTests(unittest.TestCase):
                 ('INACTIVE',False,'SOURCE_RETRACTED'))
             self.assertFalse(any(r['active'] for r in db.rows['product_images']))
             self.assertEqual(runner.audit(final['job_id'])['status'],'AUDIT_OK')
+            # The batch path stores no body copy either; every audit above ran without one.
+            self.assertEqual(db.rows['pipeline_publication_staging'],[])
+            self.assertEqual(db.rows['offer_snapshots'],[])
+            self.assertEqual(runner.audit(second)['status'],'AUDIT_OK')
 
     def test_cli_phase_backlog_retraction_retention_and_restricted_read(self):
         import io
