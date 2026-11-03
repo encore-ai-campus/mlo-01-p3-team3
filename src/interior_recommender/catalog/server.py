@@ -27,6 +27,9 @@ VECTOR_CONTRACT = 'delta-image-vectors-export-v1'
 ENV = 'INTERIOR_CATALOG_SERVER_CONFIG'
 HEX = re.compile(r'^[0-9a-f]{64}$')
 UUID = re.compile(r'^[0-9a-f]{32}$')
+# Plain TCP is accepted only when MySQL runs on this machine; remote hosts must use TLS.
+LOCAL_HOSTS = frozenset({'127.0.0.1', 'localhost', '::1'})
+IMAGE_LIMIT = 15 * 1024 * 1024
 
 
 class ServerCatalogError(ValueError):
@@ -72,9 +75,9 @@ def configuration(path=None):
         raise ServerCatalogError('SERVER_CONFIG_CONTRACT_INVALID')
     db = value.get('mysql', {})
     if (not re.fullmatch(r'[A-Za-z0-9_]+', db.get('database', '')) or not db.get('host')
-            or not db.get('user') or not db.get('password') or not Path(db.get('ssl_ca', '')).is_file()
-            or not isinstance(db.get('port', 3306), int)):
+            or not db.get('user') or not db.get('password') or not isinstance(db.get('port', 3306), int)):
         raise ServerCatalogError('MYSQL_TLS_CONFIG_REQUIRED')
+    mysql_ca(db)
     for name in ('embedding_model', 'preprocessing_version', 'scope'):
         if not isinstance(value.get(name), str) or not value[name]:
             raise ServerCatalogError('SERVER_CONFIG_INVALID')
@@ -83,15 +86,33 @@ def configuration(path=None):
     return value
 
 
+def mysql_ca(db):
+    """TLS CA path, or None only for a same-host development MySQL."""
+    ca = db.get('ssl_ca')
+    if ca is None and db.get('host') in LOCAL_HOSTS:
+        return None
+    if not isinstance(ca, str) or not Path(ca).is_file():
+        raise ServerCatalogError('MYSQL_TLS_CONFIG_REQUIRED')
+    return ca
+
+
+def mysql_options(db):
+    """Connection arguments; configuration() already checked that the CA file exists."""
+    import pymysql
+    ca = db.get('ssl_ca')
+    if ca is None and db.get('host') not in LOCAL_HOSTS:
+        raise ServerCatalogError('MYSQL_TLS_CONFIG_REQUIRED')
+    tls = dict(ssl_ca=ca, ssl_verify_cert=True, ssl_verify_identity=True) if ca is not None else {}
+    return dict(host=db['host'], port=db.get('port', 3306), user=db['user'], password=db['password'],
+                database=db['database'], charset='utf8mb4', autocommit=False, connect_timeout=5,
+                read_timeout=10, write_timeout=10, cursorclass=pymysql.cursors.DictCursor, **tls)
+
+
 @contextmanager
 def connect(config):
     import pymysql
-    db = config['mysql']
     try:
-        connection = pymysql.connect(host=db['host'], port=db.get('port', 3306), user=db['user'],
-            password=db['password'], database=db['database'], charset='utf8mb4', autocommit=False,
-            connect_timeout=5, read_timeout=10, write_timeout=10, cursorclass=pymysql.cursors.DictCursor,
-            ssl_ca=db['ssl_ca'], ssl_verify_cert=True, ssl_verify_identity=True)
+        connection = pymysql.connect(**mysql_options(config['mysql']))
     except pymysql.MySQLError:
         raise ServerCatalogError('MYSQL_UNAVAILABLE') from None
     try:
@@ -346,6 +367,48 @@ class Garage:
         return png_bytes(self.original(row), allow_webp=True)[0]
 
 
+class LocalObjects:
+    """Development stand-in for Garage with the same original()/image() checks.
+
+    Keys are content-addressed files below one root; the bytes must match the MySQL asset checksum.
+    """
+    KEY = re.compile(r'images/([0-9a-f]{64})\.(png|jpg|jpeg|webp)')
+
+    def __init__(self, config):
+        cfg = config['objects']
+        self.root = Path(cfg.get('root', '')).resolve()
+        self.bucket = cfg.get('bucket')
+        if not isinstance(self.bucket, str) or not self.bucket or not self.root.is_dir():
+            raise ServerCatalogError('LOCAL_OBJECT_STORE_INVALID')
+
+    def original(self, row):
+        digest = row['image_checksum']
+        if row['bucket'] != self.bucket or not HEX.fullmatch(digest) or not self.KEY.fullmatch(row['object_key']):
+            raise ServerCatalogError('IMAGE_OBJECT_IDENTITY_INVALID')
+        target = (self.root / row['object_key']).resolve()
+        if not target.is_relative_to(self.root) or target.is_symlink() or not target.is_file():
+            raise ServerCatalogError('IMAGE_OBJECT_MISSING')
+        if target.stat().st_size > IMAGE_LIMIT:
+            raise ServerCatalogError('IMAGE_TOO_LARGE')
+        raw = target.read_bytes()
+        if checksum(raw) != digest:
+            raise ServerCatalogError('IMAGE_CHECKSUM_MISMATCH')
+        return raw
+
+    def image(self, row):
+        return png_bytes(self.original(row), allow_webp=True)[0]
+
+
+def object_store(config):
+    """Garage by default; a local folder only when the config names one explicitly."""
+    objects = config.get('objects')
+    if objects is None:
+        return Garage(config)
+    if not isinstance(objects, dict) or objects.get('kind') != 'local':
+        raise ServerCatalogError('OBJECT_STORE_KIND_UNSUPPORTED')
+    return LocalObjects(config)
+
+
 class DeltaVectors:
     """Read a fixed Delta export, never contact Spark during user requests."""
     def __init__(self, path, config):
@@ -592,7 +655,7 @@ def main(argv=None):
             elif args.command == 'prepare-images':
                 if args.output is None:
                     raise ServerCatalogError('OUTPUT_REQUIRED')
-                print(canonical(prepare_images(source, Garage(cfg), args.output)))
+                print(canonical(prepare_images(source, object_store(cfg), args.output)))
             elif args.command == 'registration-plan':
                 if args.vectors is None:
                     raise ServerCatalogError('VECTOR_EXPORT_REQUIRED')
@@ -601,7 +664,7 @@ def main(argv=None):
                 if args.vectors is None or args.output is None:
                     raise ServerCatalogError('VECTOR_EXPORT_AND_OUTPUT_REQUIRED')
                 print(canonical(dict(status='EXPORTED', products=str(export_snapshot(
-                    source, DeltaVectors(args.vectors, cfg), Garage(cfg), args.output)))))
+                    source, DeltaVectors(args.vectors, cfg), object_store(cfg), args.output)))))
         return 0
     except Exception as exc:
         print(canonical(dict(status='FAILED', error_code=str(exc) if isinstance(exc, ServerCatalogError) else type(exc).__name__)))

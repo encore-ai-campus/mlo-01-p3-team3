@@ -31,6 +31,26 @@ $env:PYTHONPATH = (Resolve-Path src).Path
 
 2026-10-19. 연결 코드와 Garage 임베딩 실행기를 준비했다. 업무 상품 게시·MySQL 등록/활성화와 임베딩 실행기 배포는 별도 단계다. 기존 로컬 카탈로그와 SketchOn SQLite 작업 원장은 유지한다.
 
+## 로컬 MySQL 연결 (시험 전용)
+
+2026-11-03. 서버 없이 `MySQL → export → demo_sketchon 워커·웹 → LiveGuard 재조회·링크` 경로를 검증한다. 서비스 데이터 연결이 아니며, 승인 값은 모두 `test-only://` 근거를 가진 시험 표시다.
+
+- DB: 이 PC의 MySQL80 `pj3_products_local`. 스키마는 `src/interior_recommender/catalog/sql/local_service_schema.sql`로 만든다. 이 파일은 v2 게시가 검사하는 `pipeline_v2/legacy/publication/schema.py`의 `reference_ddl()` 생성본이고 계약 hash를 머리말에 적었다. 직접 고치지 않고, 서비스 스키마가 바뀌면 다시 생성한다.
+- 접속 설정: Git 제외 `sample/server_connection/local-mysql.catalog.json`. `ssl_ca: null`은 host가 `127.0.0.1`·`localhost`·`::1`일 때만 허용하고 원격 호스트는 거부한다. `objects: {kind: local, bucket, root}`가 있으면 Garage 대신 로컬 폴더(`LocalObjects`)에서 원본을 읽고, 없으면 기존 Garage를 쓴다.
+- 시드: `catalog.local_seed`가 파일 스냅샷(`products.json`·`vectors.npy`·`images/`)을 서비스 스키마의 행과 고정 벡터 export로 옮긴다. 대상은 같은 PC의 `*_local` DB만 허용하고, 시드가 아닌 행이 있으면 거부한다. 재실행하면 같은 행으로 바뀐다. 다만 링크 관측의 `expires_at`은 실행 시각 기준으로 갱신한다(`--link-days`, 기본 30). 모델·차원·전처리는 설정에서 받고 스냅샷과 다르면 거부한다. 다른 모델의 벡터로 이름만 바꾸지 않는다. 미분류(UNKNOWN) 상품은 `recognition_enabled=0`이라 추천 대상에서 빠진다.
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path src).Path
+$cfg = "<develop>\src\interior_recommender\sample\server_connection\local-mysql.catalog.json"
+..\.venv\Scripts\python.exe -m interior_recommender.catalog.local_seed --config $cfg --snapshot <develop>\data\local-demo\snapshot-v43 --vector-output data\local-mysql\vector-export-v1
+..\.venv\Scripts\python.exe -m interior_recommender.catalog.server check --config $cfg
+..\.venv\Scripts\python.exe -m interior_recommender.catalog.server export --config $cfg --vectors data\local-mysql\vector-export-v1\manifest.json --output data\local-mysql\catalog-v1
+```
+
+`src/demo_sketchon`의 웹·워커는 `INTERIOR_RECOMMENDER_PRODUCTS=data\local-mysql\catalog-v1\products.json`, `INTERIOR_CATALOG_SERVER_CONFIG=$cfg`로 실행한다. 추천 결과·링크 클릭마다 LiveGuard가 로컬 MySQL을 다시 조회한다. 서버가 복구되면 접속 설정만 서비스 DB(TLS)로 바꾼다. 다만 아래 v2 게시 간극이 해소되기 전에는 서비스 DB에서 추천 후보가 0개다.
+
+v2 게시와의 간극(2026-11-03 코드 기준): 서비스 스키마에는 추천기가 읽는 컬럼이 모두 있다. 그러나 v2 게시는 `recommendation_ready=0`, `gold_recommendation_approved=0`으로 쓰고, 이용 승인 JSON에 `decision=APPROVED`·`evidence_ref`가 없다. `product_embeddings`·`search_index_versions`도 채우지 않는다. 링크 관측 `evidence_json`의 `expires_at`도 확인이 필요하다. 상품 이미지 `object_key`가 Garage 어댑터가 요구하는 `images/sha256/<2>/<sha>.<ext>` 형식인지도 서버에서 확인해야 한다.
+
 ## 확인한 상태와 구현 범위
 
 - Spark 서비스 계정에서 Garage를 조회하고 `s3a://pj3-data/silver/product_image_vectors`를 생성했다. 2026-10-19 03:00 KST 별도 Spark 재조회에서 신규 이미지 1개의 768차원 벡터와 Delta version 1을 검증했다. 실제 API 호출 1회, 신규 적재 1행이다. 기존 검증 Delta를 운영 입력으로 바꾸지 않았다.

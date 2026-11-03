@@ -14,6 +14,7 @@
 |---|---|---|---|
 | dev 원본·시연 실행 분리 | [로컬 시연 경계](local-demo.md) | [시연 README](../../src/local_demo/README.md), [서버 연결](server-catalog.md) | `src/local_demo/`, `scripts/Start-LocalDemo.ps1`; dev 원본은 `src/demo_sketchon/` |
 | MySQL·Garage·Delta 상품 연결 | [서버 카탈로그](server-catalog.md) | [카탈로그](roles/catalog.md), [게시 계약](../design/13-gold-mysql-publication.md) | `catalog/server.py`, `catalog/server_embeddings.py`, `product_pipeline/embedding_{table,vectors}.py` |
+| 로컬 MySQL로 연결 경로 검증(시험 전용) | [서버 카탈로그 · 로컬 MySQL 연결](server-catalog.md#로컬-mysql-연결-시험-전용) | [실행·복구](execution.md) | 인프라: `catalog/server.py`(`LocalObjects`, 로컬 호스트 TLS 분기), `catalog/sql/local_service_schema.sql`(v2 스키마 생성본). 시드(표현+응용, 행 생성 함수+MySQL 쓰기): `catalog/local_seed.py`. 순위 규칙 `domain/`은 바꾸지 않는다. 의존 방향: `local_seed` → `server`(설정·접속) → `domain` |
 | 추천 이후 선택 상품 이미지 생성 | [상품 배치 미리보기](product-preview.md) | [웹](roles/web.md), [실행·복구](execution.md) | `application/preview.py`, `recommendations/preview_submissions.py`, worker/adapters |
 | SketchOn 단일 서버 MVP | [SQLite 실행·복구](execution.md), [통합 설치·실행](../../src/demo_sketchon/docs/ver2/직접추천_통합_실행.md) | [웹 담당](roles/web.md), [호출 구조](call-structure.md) | `recommendations/{views,submissions,queue,worker}.py` → `application/direct.py`, `application/deferred.py` |
 | 전체 호출·영향 분석 | [호출 구조](call-structure.md) | [전체 아키텍처](../design/00-architecture.md) | 아래 전체 계층 |
