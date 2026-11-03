@@ -5,7 +5,7 @@ import pytest
 
 from interior_recommender.assets import checksum, read_json
 from interior_recommender.batch_embedding import BatchEmbedding, create_batch
-from interior_recommender.config import Settings
+from interior_recommender.config import GEMINI_EMBEDDING, Settings
 from interior_recommender.crawl_catalog import export, prepare
 from interior_recommender.recommendation import ProductIndex, RecommendationContext
 from interior_recommender.tests.test_pipeline import FakeAdapter, image_bytes
@@ -40,7 +40,7 @@ def crawl(tmp_path):
 
 
 def embed_fixture(work, limit=None):
-    settings = Settings()
+    settings = Settings(**GEMINI_EMBEDDING)
     directory = create_batch(work / "embedding_inputs", work / "embeddings", settings)
     adapter = FakeAdapter()
     BatchEmbedding(directory, lambda _: adapter).run(work / "embedding_inputs", settings, limit=limit,

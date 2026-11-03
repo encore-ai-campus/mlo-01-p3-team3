@@ -8,7 +8,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client, override_settings
 
 from interior_recommender.assets import checksum, read_json, write_json
-from interior_recommender.config import Settings
+from interior_recommender.config import GEMINI_EMBEDDING, Settings
 from interior_recommender.pipeline import contract_hash
 from interior_recommender.recommendation import (Condition, ProductIndex, RankingPolicy, RecommendationContext,
                                     parse_context, validate_context)
@@ -413,7 +413,7 @@ def test_saved_danawa_export_reuses_vectors_and_keeps_unmapped_unknown(saved_ind
     target = tmp_path / "catalog-v1"
     path = export_catalog(saved_index, metadata, target)
     catalog = ProductIndex.load(path)
-    catalog.validate_settings(Settings())
+    catalog.validate_settings(Settings(**GEMINI_EMBEDDING))
     result = catalog.rank(source.vectors[chosen], context())
     assert [p["product_id"] for p in result["items"]] == ["verified-chair"]
     assert len(result["unverified_items"]) == 6

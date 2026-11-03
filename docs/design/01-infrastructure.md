@@ -66,7 +66,7 @@ VMware 기반 로컬 VM에 서비스를 배치하고 검증 후 AWS로 이전한
 - 작업 상태와 오류는 MySQL 및 Django 운영 화면으로 확인하고 상세 로그는 서비스별 파일 또는 systemd·컨테이너 로그로 관리한다.
 - spark-worker-01~spark-worker-03의 Spark Worker 세 대는 유지한다. AI 전용 VM을 추가하거나 Spark VM을 AI 서버로 전환하지 않는다.
 - app-01에서 Django 웹, AI API Consumer, 작업 복구를 별도 프로세스 또는 컨테이너로 실행한다. 웹 서버 시작 훅에 Consumer를 포함하지 않는다.
-- 모델 추론은 외부 API가 수행한다. app-01에는 모델 가중치나 GPU를 배치하지 않는다. 이미지 읽기·변환에 사용하는 RAM과 동시 요청 수를 제한하고 웹 응답 지연을 측정한다.
+- 입력 해석·생성 추론은 외부 API가 수행한다. 임베딩은 2026-11-03부터 로컬 공개 모델(open_clip ViT-B-32, CPU)을 추천 워커 프로세스에 한 번 로드해 사용한다(로드 후 약 1.1GB, 로드 중 최대 약 1.6GB 측정, 이 PC 2스레드 기준). GPU는 배치하지 않는다. 이미지 읽기·변환에 사용하는 RAM과 동시 요청 수를 제한하고 웹 응답 지연을 측정한다.
 - Application 서버는 이미지 저장소·Kafka·MySQL과 통신하며 외부 모델 API로 나가는 HTTPS 연결이 필요하다. 웹과 Consumer는 별도로 재시작할 수 있지만 서버 장애는 공유한다.
 - AWS에서 이미지용과 Delta용 저장 VM을 S3로 대체하면 EC2는 17대다. AI API Consumer는 Django EC2 안에서 실행한다.
 
@@ -107,9 +107,9 @@ Django·AI Consumer·작업 복구·광고 서버·Spark 검수 조회 및 MySQL
 
 ## 광고 서버 배치
 
-광고 서버(ad-01)는 Application(app-01)과 별도 Django API 서비스로 운영한다. 입력 해석·검증·추천 맥락 보존은 Application(app-01), 검색 임베딩·상품 추천과 다나와 연결 판단은 광고 서버(ad-01)의 책임이다. 외부 링크 요청은 Application의 인증 경로를 거쳐 내부 API로 전달한다. 초기 2 vCPU·4GB RAM·OS 디스크 30GB를 후보로 두고 인덱스 용량에 따라 데이터 디스크를 추가한다. 기존 MySQL·이미지용 Object Storage를 사용하며 벡터 생성은 외부 임베딩 API에 요청한다. 인덱스 원본은 Delta에서 발행하고 광고 서버는 로컬 디스크·메모리에서 검색한다. 멀티모달/임베딩 로컬 가중치나 GPU는 배치하지 않으며 초기에는 scikit-learn 콘텐츠 유사도·수동 가중합 코드를 CPU에서 실행한다. 학습 Pipeline artifact 로드는 후속 도입 시 검증한다.
+광고 서버(ad-01)는 Application(app-01)과 별도 Django API 서비스로 운영한다. 입력 해석·검증·추천 맥락 보존은 Application(app-01), 검색 임베딩·상품 추천과 다나와 연결 판단은 광고 서버(ad-01)의 책임이다. 외부 링크 요청은 Application의 인증 경로를 거쳐 내부 API로 전달한다. 초기 2 vCPU·4GB RAM·OS 디스크 30GB를 후보로 두고 인덱스 용량에 따라 데이터 디스크를 추가한다. 기존 MySQL·이미지용 Object Storage를 사용한다. 벡터 생성은 2026-11-03부터 로컬 open_clip ViT-B-32(CPU)가 맡는다. 인덱스 원본은 Delta에서 발행하고 광고 서버는 로컬 디스크·메모리에서 검색한다. GPU는 배치하지 않는다. 임베딩 가중치(open_clip ViT-B-32, 약 600MB)는 추천 워커에 둔다. 2026-11-03 결정: 상품 이미지·검색 질의 임베딩은 외부 API 대신 VM에서 실행하는 공개 모델 open_clip ViT-B-32(laion2b_s34b_b79k, MIT, 512차원, CPU)를 사용한다. 기존 Gemini 벡터는 폐기했다. 실행 위치·메모리는 [서버 카탈로그](../interior-recommender/server-catalog.md#로컬-임베딩-모델-open_clip-vit-b-32)를 따른다. 초기에는 scikit-learn 콘텐츠 유사도·수동 가중합 코드를 CPU에서 실행한다. 학습 Pipeline artifact 로드는 후속 도입 시 검증한다.
 
-Application → 광고 서버 내부 HTTP, 광고 서버 → MySQL·이미지 저장소·외부 임베딩 API, 인덱스 관리 프로세스 → Kafka·Delta용 저장소의 연결을 허용한다. Application(app-01)과 광고 서버(ad-01)는 가능하면 다른 노트북에 배치하고 인덱스 재구축이 웹·DB 자원을 독점하지 않게 제한한다. 담당자는 기존 인원 1 또는 재배정한 담당자로 확정한다. 상세 경계는 [광고 서버](07-ad-server.md)를 따른다.
+Application → 광고 서버 내부 HTTP, 광고 서버 → MySQL·이미지 저장소(임베딩은 로컬 모델), 인덱스 관리 프로세스 → Kafka·Delta용 저장소의 연결을 허용한다. Application(app-01)과 광고 서버(ad-01)는 가능하면 다른 노트북에 배치하고 인덱스 재구축이 웹·DB 자원을 독점하지 않게 제한한다. 담당자는 기존 인원 1 또는 재배정한 담당자로 확정한다. 상세 경계는 [광고 서버](07-ad-server.md)를 따른다.
 
 ## 입력 해석과 임베딩 외부 API 실행
 

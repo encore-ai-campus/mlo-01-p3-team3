@@ -7,7 +7,7 @@ import pytest
 from google.genai import types
 
 from interior_recommender.adapters.gemini import GeminiAdapter
-from interior_recommender.config import Settings
+from interior_recommender.config import GEMINI_EMBEDDING, Settings
 from interior_recommender.schemas import Interpretation
 from interior_recommender.recommendation import RecommendationContext, parse_context
 from interior_recommender.tests.test_pipeline import image_bytes
@@ -73,7 +73,7 @@ def test_image_embedding_has_no_text_and_explicit_dimension():
     client = Mock()
     client.models.embed_content.return_value = types.EmbedContentResponse(
         embeddings=[types.ContentEmbedding(values=[1.0] * 768)])
-    adapter = GeminiAdapter(Settings(), client)
+    adapter = GeminiAdapter(Settings(**GEMINI_EMBEDDING), client)
     adapter.call("embed", "", [image_bytes()])
     kwargs = client.models.embed_content.call_args.kwargs
     assert kwargs["model"] == "gemini-embedding-2"
@@ -106,7 +106,7 @@ def test_native_async_embedding_and_client_close_use_async_sdk():
     client.aio.models.embed_content = AsyncMock(return_value=types.EmbedContentResponse(
         embeddings=[types.ContentEmbedding(values=[1.0] * 768)]))
     client.aio.aclose = AsyncMock()
-    adapter = GeminiAdapter(Settings(), client)
+    adapter = GeminiAdapter(Settings(**GEMINI_EMBEDDING), client)
     result = asyncio.run(adapter.acall("embed_text", "query", []))
     assert result["payload"]["values"] == [1.0] * 768
     request = client.aio.models.embed_content.call_args.kwargs

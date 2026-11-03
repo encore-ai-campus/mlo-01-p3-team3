@@ -11,7 +11,7 @@ from PIL import Image
 from interior_recommender.adapters.cloudflare import CloudflareAdapter, CloudflareError
 from interior_recommender.adapters.router import ModelAdapter
 from interior_recommender.assets import generation_reference, read_json
-from interior_recommender.config import Settings
+from interior_recommender.config import GEMINI_EMBEDDING, Settings
 from interior_recommender.pipeline import Pipeline
 from interior_recommender.tests.test_pipeline import FakeAdapter, image_bytes, run
 
@@ -109,7 +109,7 @@ def test_router_uses_cloudflare_only_for_generation(monkeypatch):
     google, cloudflare = Mock(), Mock()
     monkeypatch.setattr("interior_recommender.adapters.router.GeminiAdapter", lambda _: google)
     monkeypatch.setattr("interior_recommender.adapters.router.CloudflareAdapter", lambda _: cloudflare)
-    adapter = ModelAdapter(Settings())
+    adapter = ModelAdapter(Settings(**GEMINI_EMBEDDING))
     adapter.call("interpret", "", [])
     adapter.call("generate", "", [])
     adapter.call("embed", "", [])

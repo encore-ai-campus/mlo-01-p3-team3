@@ -31,6 +31,26 @@ $env:PYTHONPATH = (Resolve-Path src).Path
 
 2026-10-19. 연결 코드와 Garage 임베딩 실행기를 준비했다. 업무 상품 게시·MySQL 등록/활성화와 임베딩 실행기 배포는 별도 단계다. 기존 로컬 카탈로그와 SketchOn SQLite 작업 원장은 유지한다.
 
+## 로컬 임베딩 모델 (open_clip ViT-B-32)
+
+2026-11-03 결정. 상품 이미지와 검색 질의 임베딩은 외부 API(`gemini-embedding-2`) 대신 공개 모델 open_clip ViT-B-32(`laion2b_s34b_b79k`, MIT)를 CPU에서 실행한다. 기존 Gemini 벡터(768차원)는 폐기했다. 입력 해석·생성은 계속 외부 API를 쓴다.
+
+- 계약: `embedding_model=open_clip:ViT-B-32/laion2b_s34b_b79k`, `dimension=512`, `preprocessing_version=exif-rgb-fit1024-openclip-default-l2-v1`(EXIF 회전 → RGB → 긴 변 1024 이하로 축소(API 경로와 같음) → open_clip 기본 전처리 → L2). `config.py` 기본값이다. Gemini는 `AI_EMBEDDING_MODEL`·`AI_EMBEDDING_DIMENSION`·`AI_EMBEDDING_PREPROCESSING`(`config.GEMINI_EMBEDDING` 값)으로 다시 고를 수 있다. 카탈로그·질의·서버 설정의 세 값이 다르면 기존 검사가 거부한다.
+- 코드(계층): 인프라 `adapters/open_clip.py`(프로세스당 한 번 지연 로드·잠금 공유, `embed`·`embed_text`·`embed_batch`), `adapters/router.py::provider_for`가 모델 이름으로 제공처를 고른다. 응용 `application/direct.py`는 로컬 모델에 Gemini 접두어를 붙이지 않고 질의 조각을 넘긴다. 표현+응용 `catalog/local_embeddings.py`는 파일 snapshot을 API 없이 다시 임베딩한다. 순위 규칙(`domain/`)은 바꾸지 않았다.
+- 질의: 텍스트 인코더는 영어 전용이고 77토큰까지 읽는다. 해석 프롬프트가 `search_terms`·`room_context`를 영어로 내게 했고 SketchOn 스타일 색상 문구도 영어다. 어댑터는 한글이 든 조각(원문 그대로인 재질 `source_quote` 등)을 빼고, 77토큰을 넘으면 뒤쪽 조각(방 특징 → 방 묘사 순)부터 뺀다. 첫 조각(카테고리·검색어)은 남긴다. 로컬 모델일 때 스타일 색상 문구는 검색어 바로 뒤에 둔다. 실제 사용한 문장·뺀 조각·토큰 수는 질의 receipt에 남는다. 한글 조각을 빼도 재질·색상 조건은 순위의 조건 대조에 그대로 쓰인다. 템플릿 검색 경로(`web/workflow.py`)도 같은 규칙이다. 로컬 모델이면 요구 조건(카테고리·색상·재질·형태·검색어)을 조각으로 넘겨 한글 조각만 빠지게 하고, 해석 프롬프트가 `search_terms`를 영어로 내게 한다. `plan.json`의 `search_text`(공백 연결)는 그대로다.
+- 의존성: `src/interior_recommender/requirements-local-embedding.lock.txt`(torch 2.15 CPU, open_clip_torch 3.3.0, PyTorch CPU 색인 사용)에 고정했고 `requirements-mvp.lock.txt`(따라서 `requirements-server.lock.txt`)와 SketchOn `requirements.txt`가 포함한다. `pyproject.toml`에는 CUDA 휠을 피하려고 선택 항목 `local-embedding`으로만 둔다. 가중치는 처음 로드할 때 Hugging Face에서 받아 `HF_HOME`에 캐시한다. 미설치면 설치 안내 오류로 실패한다.
+- 자원(이 PC i5-1340P, 2스레드): 모델 로드 후 프로세스 약 1.1GB, 로드 중 최대 약 1.6GB. 질의 1건 약 37ms. 이미지는 파일 읽기·디코딩·전처리를 포함해 32장 묶음으로 초당 약 4.3장(1,278장 300초). 수만 장이면 2 vCPU에서 수 시간이므로 서버 배치는 파이프라인과 겹치지 않는 VM·시간에 돌린다. VM 실측은 서버 복구 후 한다.
+- 스레드: `AI_EMBEDDING_THREADS`, 없으면 워커의 `RECOMMENDATION_BLAS_THREADS`, 기본 1. 로컬 모델 호출은 워커 사이 API 한도(provider gate)를 잡지 않는다.
+- 데모: `INTERIOR_RECOMMENDER_DEMO=1`은 고정 해석·가짜 임베딩을 쓴다. `INTERIOR_DEMO_REAL_EMBEDDING=1`을 더하면 질의·이미지 임베딩만 실제 로컬 모델을 쓴다(외부 요청 없음).
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path src).Path
+$env:AI_EMBEDDING_THREADS = "2"
+<venv>\Scripts\python.exe -m interior_recommender.catalog.local_embeddings --source <develop>\data\local-demo\snapshot-v43 --output data\local-mysql\snapshot-clip-v1
+```
+
+출력 폴더나 `<출력>.partial`이 이미 있으면 거부한다(남은 `.partial`은 지우지 않으니 확인 후 직접 정리).
+
 ## 로컬 MySQL 연결 (시험 전용)
 
 2026-11-03. 서버 없이 `MySQL → export → demo_sketchon 워커·웹 → LiveGuard 재조회·링크` 경로를 검증한다. 서비스 데이터 연결이 아니며, 승인 값은 모두 `test-only://` 근거를 가진 시험 표시다.
@@ -42,12 +62,12 @@ $env:PYTHONPATH = (Resolve-Path src).Path
 ```powershell
 $env:PYTHONPATH = (Resolve-Path src).Path
 $cfg = "<develop>\src\interior_recommender\sample\server_connection\local-mysql.catalog.json"
-..\.venv\Scripts\python.exe -m interior_recommender.catalog.local_seed --config $cfg --snapshot <develop>\data\local-demo\snapshot-v43 --vector-output data\local-mysql\vector-export-v1
-..\.venv\Scripts\python.exe -m interior_recommender.catalog.server check --config $cfg
-..\.venv\Scripts\python.exe -m interior_recommender.catalog.server export --config $cfg --vectors data\local-mysql\vector-export-v1\manifest.json --output data\local-mysql\catalog-v1
+<venv>\Scripts\python.exe -m interior_recommender.catalog.local_seed --config $cfg --snapshot data\local-mysql\snapshot-clip-v1 --vector-output data\local-mysql\vector-export-clip-v1
+<venv>\Scripts\python.exe -m interior_recommender.catalog.server check --config $cfg
+<venv>\Scripts\python.exe -m interior_recommender.catalog.server export --config $cfg --vectors data\local-mysql\vector-export-clip-v1\manifest.json --output data\local-mysql\catalog-clip-v1
 ```
 
-`src/demo_sketchon`의 웹·워커는 `INTERIOR_RECOMMENDER_PRODUCTS=data\local-mysql\catalog-v1\products.json`, `INTERIOR_CATALOG_SERVER_CONFIG=$cfg`로 실행한다. 추천 결과·링크 클릭마다 LiveGuard가 로컬 MySQL을 다시 조회한다. 서버가 복구되면 접속 설정만 서비스 DB(TLS)로 바꾼다. 다만 아래 v2 게시 간극이 해소되기 전에는 서비스 DB에서 추천 후보가 0개다.
+`src/demo_sketchon`의 웹·워커는 `INTERIOR_RECOMMENDER_PRODUCTS=data\local-mysql\catalog-clip-v1\products.json`, `INTERIOR_CATALOG_SERVER_CONFIG=$cfg`로 실행한다. 추천 결과·링크 클릭마다 LiveGuard가 로컬 MySQL을 다시 조회한다. 서버가 복구되면 접속 설정만 서비스 DB(TLS)로 바꾼다. 다만 아래 v2 게시 간극이 해소되기 전에는 서비스 DB에서 추천 후보가 0개다.
 
 v2 게시와의 간극(2026-11-03 코드 기준): 서비스 스키마에는 추천기가 읽는 컬럼이 모두 있다. 그러나 v2 게시는 `recommendation_ready=0`, `gold_recommendation_approved=0`으로 쓰고, 이용 승인 JSON에 `decision=APPROVED`·`evidence_ref`가 없다. `product_embeddings`·`search_index_versions`도 채우지 않는다. 링크 관측 `evidence_json`의 `expires_at`도 확인이 필요하다. 상품 이미지 `object_key`가 Garage 어댑터가 요구하는 `images/sha256/<2>/<sha>.<ext>` 형식인지도 서버에서 확인해야 한다.
 

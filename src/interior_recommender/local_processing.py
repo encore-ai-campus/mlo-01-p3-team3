@@ -9,15 +9,20 @@ from .schemas import Box
 LOCAL_PROCESSING_VERSION = "semantic-results-v1"
 
 
-def search_query(plan):
-    """Compose a query from interpreted requirements, never raw drawing labels."""
+def requirement_terms(plan):
+    """Unique interpreted requirements in query order, never raw drawing labels."""
     terms = [plan.get(key) for key in ("category_code", "color", "material", "shape")]
     terms.extend(plan.get("search_terms", []))
     unique = {}
     for term in terms:
         if term and (cleaned := " ".join(term.split())):
             unique.setdefault(cleaned.casefold(), cleaned)
-    return " ".join(unique.values())
+    return list(unique.values())
+
+
+def search_query(plan):
+    """Compose a query from interpreted requirements, never raw drawing labels."""
+    return " ".join(requirement_terms(plan))
 
 
 def map_region(box, mapping):

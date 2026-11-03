@@ -11,11 +11,12 @@ from uuid import UUID, uuid4
 
 from PIL import Image, ImageDraw
 
-from ..adapters.router import ModelAdapter
+from ..adapters.open_clip import SEGMENT_SEPARATOR, is_local_embedding
+from ..adapters.router import ModelAdapter, embedding_query
 from ..assets import checksum, generation_reference, png_bytes, read_json, write_bytes, write_json
 from ..config import Settings
 from ..pipeline import Pipeline, contract_hash, create_run, now, run_lock
-from ..local_processing import LOCAL_PROCESSING_VERSION, assess_comparison, map_region, rank_candidates, search_query
+from ..local_processing import LOCAL_PROCESSING_VERSION, assess_comparison, map_region, rank_candidates, requirement_terms, search_query
 from ..schemas import ReferenceStructure, Template, normalized_vector
 from ..scale import api_scale_bounds
 from ..services import (comparison_prompt, generation_prompt, scene_plan_prompt, reference_structure_prompt,
@@ -310,8 +311,10 @@ class Studio:
             p.manifest["status"] = "TEMPLATE_UNAVAILABLE"
             p.save()
             return
-        query_text = search_query(plan)
-        query = p.stage("template-query", "embed_text", "task: search result | query: " + query_text, [],
+        # open_clip gets " | " segments so the adapter can drop non-English (e.g. Korean color) terms one by one.
+        query_text = (SEGMENT_SEPARATOR.join(requirement_terms(plan)) if is_local_embedding(p.settings.embedding_model)
+                      else search_query(plan))
+        query = p.stage("template-query", "embed_text", embedding_query(query_text, p.settings), [],
                         lambda value: {"values": normalized_vector(value["values"], p.settings.dimension)})["values"]
         vectors, reused_vectors = {}, {}
         saved_vectors = json.loads(p.asset("inputs/danawa-vectors.json")) if danawa else {}
