@@ -195,6 +195,19 @@ class MySQLSource:
                 yield self.vector_identity(row)
             after_image, after_embedding = rows[-1]['image_uuid'], rows[-1]['embedding_id']
 
+    def current_rows(self, pairs):
+        """Active links of (product_uuid, asset_id): a re-collected but identical photo keeps its asset."""
+        if not pairs or len(pairs) > 100 or any(not (UUID.fullmatch(p) and UUID.fullmatch(a)) for p, a in pairs):
+            raise ServerCatalogError('IMAGE_IDS_INVALID')
+        base = SELECT + ' WHERE e.model_version=%s AND e.preprocessing_version=%s AND e.dimension=%s AND pi.active=1'
+        params = (self.config['embedding_model'], self.config['preprocessing_version'], self.config['dimension'])
+        sql = base + ' AND (pi.product_id,pi.asset_id) IN (' + ','.join('(%s,%s)' for _ in pairs) + ') ORDER BY pi.id,e.id'
+        for row in self.all(sql, params + tuple(x for pair in pairs for x in pair)):
+            try:
+                yield self.vector_identity(row)
+            except ServerCatalogError:
+                continue  # a malformed vector reference only removes that row (the candidate becomes unavailable)
+
     @staticmethod
     def vector_identity(row):
         ref = parsed(row['vector_ref_json'])
@@ -247,11 +260,59 @@ def eligible(row):
     return approved(row['usage_review_json'], 'RECOMMENDATION') and approved(row['usage_policy_json'], 'RECOMMENDATION')
 
 
+BINDING_VERSION = 2
+# Collection metadata (updated_at, gold_snapshot_ref_json, source_refs_json, field_lineage_json,
+# raw_document_id, image row id, linked_at ...) changes on every re-collection even when nothing a
+# user sees changed. The binding therefore compares only what the catalog exposes or ranks on.
+CONTENT_EXCLUDED = {'image_id', 'image', 'metadata_source'}
+
+
+def content_hash(row):
+    value = product(row, '-', '-').model_dump(exclude=CONTENT_EXCLUDED)
+    return checksum(canonical(value).encode())
+
+
+def _manifest_checksum(index_manifest):
+    return checksum(canonical(parsed(index_manifest)).encode()) if index_manifest is not None else None
+
+
 def binding(row, index_id, index_manifest=None):
+    """Content binding (v2): identity is product + content-addressed asset, not the image row id."""
+    return dict(binding_version=BINDING_VERSION, image_uuid=row['image_uuid'], product_uuid=row['product_uuid'],
+                asset_id=row['asset_id'], image_checksum=row['image_checksum'], embedding_id=row['embedding_id'],
+                embedding_registry_id=row.get('embedding_registry_id', row['embedding_id']),
+                index_id=index_id, index_manifest_checksum=_manifest_checksum(index_manifest), content_hash=content_hash(row))
+
+
+def legacy_binding(row, index_id, index_manifest=None):
+    """Pre-v2 binding kept in stored results: exact row hash, located by image row id."""
     return dict(image_uuid=row['image_uuid'], product_uuid=row['product_uuid'], asset_id=row['asset_id'],
                 embedding_id=row['embedding_id'], embedding_registry_id=row.get('embedding_registry_id', row['embedding_id']),
-                index_id=index_id, index_manifest_checksum=checksum(canonical(parsed(index_manifest)).encode()) if index_manifest is not None else None,
+                index_id=index_id, index_manifest_checksum=_manifest_checksum(index_manifest),
                 row_hash=checksum(canonical(row).encode()))
+
+
+def _matches(row, active, expected):
+    if expected.get('binding_version') == BINDING_VERSION:
+        try:
+            current = binding(row, active['id'], active['manifest_json'])
+        except (ServerCatalogError, ValueError):
+            return False
+        return {**current, 'image_uuid': expected['image_uuid']} == expected
+    return legacy_binding(row, active['id'], active['manifest_json']) == expected
+
+
+def _approved_quietly(row, scope):
+    try:
+        return approved(row['usage_review_json'], scope) and approved(row['usage_policy_json'], scope)
+    except ServerCatalogError:
+        return False
+
+
+# Error codes callers and stored runs already know; finer reasons stay in guard_excluded.
+LEGACY_REASON = {'CURRENT_IMAGE_NOT_ELIGIBLE': 'CURRENT_PRODUCT_OR_INDEX_CHANGED',
+                 'CURRENT_CONTENT_CHANGED': 'CURRENT_PRODUCT_OR_INDEX_CHANGED',
+                 'PUBLICATION_REFERENCE_INVALID': 'CURRENT_PRODUCT_OR_INDEX_CHANGED'}
 
 
 class LiveGuard:
@@ -264,6 +325,81 @@ class LiveGuard:
             if active['id'] != index_id or checksum(canonical(parsed(active['manifest_json'])).encode()) != manifest_checksum:
                 raise ServerCatalogError('CURRENT_INDEX_CHANGED')
 
+    @staticmethod
+    def _inspect(source, active, bindings, scope):
+        """Per-binding verdicts against current rows: {image_uuid: (reason or None, current row or None)}.
+
+        v2 bindings find the active link of the same product and asset, so an identical photo that was
+        re-collected under a new image row still matches; legacy bindings keep the exact row lookup.
+        """
+        wanted = {b['image_uuid']: b for b in bindings}
+        if len(wanted) != len(bindings):
+            raise ServerCatalogError('DUPLICATE_SERVER_BINDING')
+        candidates = {uuid: [] for uuid in wanted}
+        legacy = [u for u, b in wanted.items() if b.get('binding_version') != BINDING_VERSION]
+        for start in range(0, len(legacy), 100):
+            for row in source.rows(legacy[start:start + 100]):
+                if row['image_uuid'] in candidates:
+                    candidates[row['image_uuid']].append(row)
+        modern = {}
+        for uuid, b in wanted.items():
+            if b.get('binding_version') == BINDING_VERSION:
+                modern.setdefault((b['product_uuid'], b['asset_id']), []).append(uuid)
+        pairs = list(modern)
+        for start in range(0, len(pairs), 100):
+            for row in source.current_rows(pairs[start:start + 100]):
+                for uuid in modern.get((row['product_uuid'], row['asset_id']), []):
+                    candidates[uuid].append(row)
+        plans, verdicts = {}, {}
+        for uuid, expected in wanted.items():
+            rows = [r for r in candidates[uuid] if r['embedding_id'] == expected['embedding_id']]
+            if expected.get('binding_version') != BINDING_VERSION and len(rows) > 1:
+                verdicts[uuid] = ('CURRENT_CONTENT_CHANGED', None)
+                continue
+            verdict = ('CURRENT_PRODUCT_OR_IMAGE_UNAVAILABLE', None)
+            for row in rows:
+                try:
+                    ok = eligible(row)
+                except ServerCatalogError:
+                    ok = False  # malformed approval data on one row excludes that item, not the request
+                if not ok:
+                    reason = 'CURRENT_IMAGE_NOT_ELIGIBLE'
+                elif not _matches(row, active, expected):
+                    reason = 'CURRENT_CONTENT_CHANGED'
+                elif scope != 'RECOMMENDATION' and not _approved_quietly(row, scope):
+                    reason = 'IMAGE_USAGE_NOT_APPROVED'
+                else:
+                    try:
+                        plan = parsed(row['gold_snapshot_ref_json'])['plan_id']
+                    except (ServerCatalogError, KeyError, TypeError):
+                        plan = None
+                    if not isinstance(plan, str):
+                        reason = 'PUBLICATION_REFERENCE_INVALID'
+                    else:
+                        if plan not in plans:
+                            plans[plan] = source.publication_complete(plan)
+                        reason = None if plans[plan] else 'PUBLICATION_NOT_COMPLETE'
+                verdict = (reason, row)
+                if reason is None:
+                    break
+            verdicts[uuid] = verdict
+        return verdicts
+
+    def check(self, bindings):
+        """Recommendation-time check that excludes only the stale items.
+
+        Raises when the whole catalog is unusable (active index changed or not ready);
+        otherwise returns {image_uuid: None (current) or item-level reason}.
+        """
+        if not bindings:
+            raise ServerCatalogError('SERVER_BINDINGS_REQUIRED')
+        with connect(self.config) as source:
+            active = source.index()
+            current = checksum(canonical(parsed(active['manifest_json'])).encode())
+            if any(b['index_id'] != active['id'] or b['index_manifest_checksum'] != current for b in bindings):
+                raise ServerCatalogError('CURRENT_INDEX_CHANGED')
+            return {uuid: reason for uuid, (reason, _) in self._inspect(source, active, bindings, 'RECOMMENDATION').items()}
+
     def validate(self, bindings, *, link=False, scope='RECOMMENDATION'):
         if scope not in {'RECOMMENDATION', 'GENERATION_REFERENCE'}:
             raise ServerCatalogError('USAGE_SCOPE_UNSUPPORTED')
@@ -271,25 +407,12 @@ class LiveGuard:
             raise ServerCatalogError('SERVER_BINDINGS_REQUIRED')
         with connect(self.config) as source:
             active = source.index()
-            wanted = {b['image_uuid']: b for b in bindings}
-            if len(wanted) != len(bindings):
-                raise ServerCatalogError('DUPLICATE_SERVER_BINDING')
-            rows = {}
-            for row in source.rows(list(wanted)):
-                expected = wanted[row['image_uuid']]
-                if row['embedding_id'] != expected['embedding_id']:
-                    continue
-                if row['image_uuid'] in rows or not eligible(row) or binding(row, active['id'], active['manifest_json']) != expected:
-                    raise ServerCatalogError('CURRENT_PRODUCT_OR_INDEX_CHANGED')
-                if scope != 'RECOMMENDATION' and not (approved(row['usage_review_json'], scope)
-                                                     and approved(row['usage_policy_json'], scope)):
-                    raise ServerCatalogError('IMAGE_USAGE_NOT_APPROVED')
-                snapshot = parsed(row['gold_snapshot_ref_json'])
-                if not source.publication_complete(snapshot['plan_id']):
-                    raise ServerCatalogError('PUBLICATION_NOT_COMPLETE')
-                rows[row['image_uuid']] = row
-            if set(rows) != set(wanted):
-                raise ServerCatalogError('CURRENT_PRODUCT_OR_IMAGE_UNAVAILABLE')
+            verdicts = self._inspect(source, active, bindings, scope)
+            failures = [LEGACY_REASON.get(reason, reason) for reason, _ in verdicts.values() if reason]
+            if failures:
+                # Same precedence as before: a current-row mismatch outranks a missing row.
+                raise ServerCatalogError(next((r for r in failures if r != 'CURRENT_PRODUCT_OR_IMAGE_UNAVAILABLE'), failures[0]))
+            rows = {uuid: row for uuid, (_, row) in verdicts.items()}
             if link:
                 if len(rows) != 1:
                     raise ServerCatalogError('LINK_TARGET_AMBIGUOUS')

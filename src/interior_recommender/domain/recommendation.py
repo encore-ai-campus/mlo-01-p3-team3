@@ -17,6 +17,58 @@ from .interior import FEATURE_WEIGHTS, INTERIOR_VERSION, InteriorProfile, compat
 RANKING_VERSION = "interior-content-v3"
 CONTEXT_VERSION = "direct-context-v3"
 
+# Current-state guard at return time: check a window of top candidates per group in one round trip,
+# drop only the stale items and fill from the next candidates. Bounded so a mostly stale catalog
+# cannot turn one request into an unbounded scan.
+GUARD_ROUNDS = 2
+GUARD_WINDOW = (2, 3)  # candidates checked per missing slot in round 1, round 2
+GUARD_ALTERNATES = GUARD_ROUNDS  # one image per product per round, so more could never be checked
+
+
+def guarded_selection(groups, limit, check):
+    """Pick up to ``limit`` products per group, in order, among images ``check`` reports current.
+
+    ``groups`` maps a group name to ordered candidate images (dicts with ``image_id``/``product_id``);
+    a product may appear more than once (alternate images, best first). A product's next image is
+    checked only after a better one failed, and each product is returned at most once.
+    ``check(items)`` returns ``{image_id: None | reason}``; whole-request failures are raised by ``check``.
+    Returns ``(chosen, excluded)`` where ``excluded`` lists every checked image that failed.
+    """
+    chosen = {name: [] for name in groups}
+    taken = {name: set() for name in groups}
+    checked = set()
+    excluded = []
+    for round_no in range(GUARD_ROUNDS):
+        batch = []
+        for name, items in groups.items():
+            budget = (limit - len(chosen[name])) * GUARD_WINDOW[round_no]
+            pending = set()
+            for item in items:
+                if budget <= 0:
+                    break
+                key = (name, item["image_id"])
+                if key in checked or item["product_id"] in taken[name] or item["product_id"] in pending:
+                    continue
+                pending.add(item["product_id"])
+                checked.add(key)
+                batch.append((name, item))
+                budget -= 1
+        if not batch:
+            break
+        verdict = check([item for _, item in batch])
+        for name, item in batch:
+            reason = verdict.get(item["image_id"], "GUARD_RESULT_MISSING")
+            if reason is not None:
+                excluded.append({"group": name, "product_id": item["product_id"], "image_id": item["image_id"], "reason": reason})
+            elif len(chosen[name]) < limit and item["product_id"] not in taken[name]:
+                taken[name].add(item["product_id"])
+                chosen[name].append(item)
+    for name in chosen:
+        rank = {id(item): n for n, item in enumerate(groups[name])}
+        chosen[name].sort(key=lambda item: rank[id(item)])
+    return chosen, excluded
+
+
 
 class RankingPolicy(Contract):
     version: Literal["weighted-content-v1", "weighted-content-v2", "interior-content-v3"] = RANKING_VERSION
@@ -356,27 +408,40 @@ class ProductIndex:
                 if interior is not None:
                     item["interior_match"] = interior
                     item["match_explanation"] = interior["reasons"] or ["방 맥락을 반영한 임베딩 유사도를 기준으로 추천했습니다. 확인된 상품 특징이 부족하면 개별 조화 여부는 미확인입니다."]
-                previous = best[group].get(product.product_id)
                 key = lambda x: (-x["score"], -x["similarity"], x["product_id"], x["image_id"])
-                if previous is None or key(item) < key(previous):
-                    best[group][product.product_id] = item
+                kept = best[group].setdefault(product.product_id, [])
+                kept.append(item)
+                kept.sort(key=key)
+                del kept[GUARD_ALTERNATES:]  # alternates only matter when the best image turns stale
         order = lambda x: (-x["score"], -x["similarity"], x["product_id"], x["image_id"])
+        guard = None
+        if self.server_catalog is None:
+            chosen = {"items": heapq.nsmallest(limit, (v[0] for v in best["MATCH"].values()), key=order),
+                      "unverified_items": heapq.nsmallest(limit, (v[0] for v in best["UNKNOWN"].values()), key=order)}
+        else:
+            bindings = self.server_catalog['bindings']
+            groups = {"items": sorted((i for v in best["MATCH"].values() for i in v), key=order),
+                      "unverified_items": sorted((i for v in best["UNKNOWN"].values() for i in v), key=order)}
+            if any(groups.values()):
+                chosen, failed = guarded_selection(
+                    groups, limit, lambda items: self.live_guard.check([bindings[i['image_id']] for i in items]))
+            else:
+                expected = next(iter(bindings.values()))
+                self.live_guard.validate_index(expected['index_id'], expected['index_manifest_checksum'])
+                chosen, failed = {"items": [], "unverified_items": []}, []
+            for item in chosen["items"] + chosen["unverified_items"]:
+                item['server_binding'] = bindings[item['image_id']]
+            reasons = {}
+            for entry in failed:
+                reasons[entry["reason"]] = reasons.get(entry["reason"], 0) + 1
+            guard = {"count": len(failed), "reasons": reasons, "items": failed[:20]}
         result = {"ranking_version": policy.version, "policy": policy.model_dump(), "weight_source": "MANUAL_INITIAL",
                 "sklearn_version": sklearn.__version__, "index_version": self.version, "score_is_probability": False,
                 "searched_images": len(self.products), "excluded_images": excluded,
-                "items": heapq.nsmallest(limit, best["MATCH"].values(), key=order),
-                "unverified_items": heapq.nsmallest(limit, best["UNKNOWN"].values(), key=order),
+                "items": chosen["items"], "unverified_items": chosen["unverified_items"],
                 "unapplied_conditions": context.unapplied_conditions}
         if self.server_catalog is not None:
-            selected = result['items'] + result['unverified_items']
-            bindings = [self.server_catalog['bindings'][item['image_id']] for item in selected]
-            if bindings:
-                self.live_guard.validate(bindings)
-            else:
-                expected = next(iter(self.server_catalog['bindings'].values()))
-                self.live_guard.validate_index(expected['index_id'], expected['index_manifest_checksum'])
-            for item, bound in zip(selected, bindings):
-                item['server_binding'] = bound
+            result['guard_excluded'] = guard
             result['catalog_source'] = {k: self.server_catalog[k] for k in
                 ('contract', 'index_id', 'publication_plan_ids', 'delta_path', 'delta_version')}
         return result
