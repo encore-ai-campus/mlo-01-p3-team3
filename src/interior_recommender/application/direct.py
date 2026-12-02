@@ -1,5 +1,6 @@
 """Direct recommendations and optional selected-product placement previews."""
 import json
+import os
 import time
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -15,23 +16,28 @@ from ..schemas import InputRequest, normalized_vector
 from ..domain.interior import query_terms
 from ..services import PROMPT_VERSION, SCHEMA_VERSION
 from ..catalog.danawa import DanawaCatalog
+from ..adapters.open_clip import OpenClipAdapter, is_local_embedding
+from ..adapters.router import GEMINI_QUERY_PREFIX, embedding_query  # noqa: F401  (re-exported)
 from ..web.workflow import DemoAdapter, Studio
 
 
 # Versioned SketchOn choices describe color/tone, not required product materials.
+# Query phrases are English: the local open_clip text encoder is English-only (2026-11-03).
 STYLE_COLORS_V2 = {
-    "크림 패브릭": ("ivory", "크림색 아이보리 밝은 뉴트럴 톤 cream ivory color"),
-    "오크 우드": ("brown", "밝은 갈색 베이지 내추럴 톤 light brown beige color"),
-    "세이지 그린": ("green", "차분한 세이지 초록색 톤 muted sage green color"),
+    "크림 패브릭": ("ivory", "cream ivory color, light neutral tone"),
+    "오크 우드": ("brown", "light brown beige color, natural tone"),
+    "세이지 그린": ("green", "muted sage green color"),
 }
-
-
 class DirectDemoAdapter(DemoAdapter):
     def call(self, kind, prompt, images, schema=None):
         if kind == "direct_context":
-            value = RecommendationContext(decision="ACCEPTED", category_code="CHAIR", search_terms=["의자"],
+            value = RecommendationContext(decision="ACCEPTED", category_code="CHAIR", search_terms=["chair"],
                                           reason="데모 고정 해석입니다. 실제 사진/요구사항 분석이 아닙니다.")
             return {"payload": {"text": value.model_dump_json()}, "usage_json": {"demo": True}, "provider_request_id": None}
+        if (kind in {"embed", "embed_text"} and is_local_embedding(self.settings.embedding_model)
+                and os.environ.get("INTERIOR_DEMO_REAL_EMBEDDING") == "1"):
+            # Opt-in: a local model makes no external request, so a demo may use the real embedding.
+            return OpenClipAdapter(self.settings).call(kind, prompt, images, schema)
         if kind not in {"embed_text", "generate"}:
             raise ValueError("Unsupported direct recommendation or optional preview operation")
         return super().call(kind, prompt, images, schema)
@@ -225,7 +231,8 @@ class DirectStudio(Studio):
             p.save()
             return
         policy = RankingPolicy.model_validate(p.manifest["direct_contract"]["ranking_policy"])
-        query_text = " | ".join([context.category_code, *context.search_terms, context.room_context])
+        head = [context.category_code, *context.search_terms]
+        query_text = " | ".join([*head, context.room_context])
         if policy.version in {"weighted-content-v2", "interior-content-v3"}:
             # Preserve the original wording (including negation) in semantic search.
             query_text = " | ".join([query_text, *(c.source_quote for c in context.required if c.field == "material")])
@@ -247,7 +254,12 @@ class DirectStudio(Studio):
                     if preferences[0] not in STYLE_COLORS_V2:
                         raise ValueError("Unsupported style color preference")
                     style_color, color_query = STYLE_COLORS_V2[preferences[0]]
-                    query_text = " | ".join([query_text, color_query])
+                    if is_local_embedding(p.settings.embedding_model):
+                        # The adapter drops trailing segments to fit 77 tokens: room description goes
+                        # first, so the chosen style color sits right after the search terms.
+                        query_text = query_text.replace(" | ".join(head), " | ".join([*head, color_query]), 1)
+                    else:
+                        query_text = " | ".join([query_text, color_query])
                     # Explicit requirements and preferences from the original text take precedence.
                     required_color = next((c.value for c in context.required if c.field == "color" and c.operator == "EQ"), None)
                     if required_color:
@@ -258,7 +270,7 @@ class DirectStudio(Studio):
                         color_source = "style"
             else:
                 query_text = " | ".join([query_text, *preferences])
-        query = p.stage("query", "embed_text", "task: search result | query: " + query_text, [],
+        query = p.stage("query", "embed_text", embedding_query(query_text, p.settings), [],
                         lambda value: {"values": normalized_vector(value["values"], p.settings.dimension)})["values"]
         started = time.monotonic()
         try:

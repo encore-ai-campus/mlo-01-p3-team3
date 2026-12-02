@@ -5,7 +5,7 @@ import pytest
 
 from interior_recommender.assets import read_json
 from interior_recommender.batch_embedding import BatchEmbedding, create_batch
-from interior_recommender.config import Settings
+from interior_recommender.config import GEMINI_EMBEDDING, Settings
 from interior_recommender.tests.test_pipeline import FakeAdapter, image_bytes
 from interior_recommender.tests.test_web_workflow import wait
 from interior_recommender.web.danawa import DanawaCatalog
@@ -18,7 +18,7 @@ def saved_index(tmp_path):
     source.mkdir()
     for i in range(7):
         (source / f"chair-{i}.png").write_bytes(image_bytes((100 + i, 80)))
-    output = create_batch(source, tmp_path / "saved", Settings())
+    output = create_batch(source, tmp_path / "saved", Settings(**GEMINI_EMBEDDING))
     adapter = FakeAdapter()
     original = adapter.call
 
@@ -28,11 +28,14 @@ def saved_index(tmp_path):
         return response
 
     adapter.call = embed
-    BatchEmbedding(output, lambda _: adapter).run(source, Settings(), requests_per_minute=1000000, progress=lambda _: None)
+    BatchEmbedding(output, lambda _: adapter).run(source, Settings(**GEMINI_EMBEDDING), requests_per_minute=1000000, progress=lambda _: None)
     return output / "index.json"
 
 
-def test_saved_vectors_rank_and_survive_selection_without_image_embedding(saved_index, tmp_path):
+def test_saved_vectors_rank_and_survive_selection_without_image_embedding(saved_index, tmp_path, monkeypatch):
+    for key, value in (("AI_EMBEDDING_MODEL", "gemini-embedding-2"), ("AI_EMBEDDING_DIMENSION", "768"),
+                       ("AI_EMBEDDING_PREPROCESSING", "exif-rgb-fit1024-png-l2-v1")):
+        monkeypatch.setenv(key, value)  # the saved Danawa index is a Gemini file catalog
     catalog = DanawaCatalog(saved_index)
     desired = catalog.templates[-1]["id"]
     calls = Counter()
@@ -81,7 +84,7 @@ def test_saved_vectors_rank_and_survive_selection_without_image_embedding(saved_
 def test_corrupt_completed_embedding_is_excluded_and_model_mismatch_rejected(saved_index):
     catalog = DanawaCatalog(saved_index)
     with pytest.raises(ValueError, match="모델"):
-        catalog.validate_settings(Settings(dimension=128))
+        catalog.validate_settings(Settings(**{**GEMINI_EMBEDDING, "dimension": 128}))
     index = read_json(saved_index)
     (saved_index.parent / index["files"][0]["embedding_file"]).write_text('{"values": []}')
     loaded = DanawaCatalog(saved_index)

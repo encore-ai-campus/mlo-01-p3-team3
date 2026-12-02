@@ -15,6 +15,7 @@ from django.db import close_old_connections, connections
 from django.utils import timezone
 from threadpoolctl import threadpool_limits
 
+from interior_recommender.adapters.router import provider_for
 from interior_recommender.application.deferred import DeferredPipeline
 from interior_recommender.application import preview
 from interior_recommender.application.locks import RunBusy, execution_lock
@@ -239,8 +240,9 @@ class Worker:
                 except ProviderCallRequired as call:
                     model = pipeline.settings.embedding_model if call.kind == "embed_text" else pipeline.settings.image_model if call.kind == "generate" else pipeline.settings.analysis_model
                     permit = None
-                    if not self.engine.demo:
-                        provider = pipeline.settings.image_provider if call.kind == "generate" else "gemini"
+                    provider = provider_for(pipeline.settings, call.kind)
+                    # A local embedding model has no account/model quota to share between workers.
+                    if not self.engine.demo and provider != "open_clip":
                         permit, due = await db(queue.acquire_provider, claimed, model, call.kind, provider)
                         if due:
                             raise RetryScheduled(due.timestamp())

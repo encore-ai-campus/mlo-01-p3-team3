@@ -27,6 +27,9 @@ VECTOR_CONTRACT = 'delta-image-vectors-export-v1'
 ENV = 'INTERIOR_CATALOG_SERVER_CONFIG'
 HEX = re.compile(r'^[0-9a-f]{64}$')
 UUID = re.compile(r'^[0-9a-f]{32}$')
+# Plain TCP is accepted only when MySQL runs on this machine; remote hosts must use TLS.
+LOCAL_HOSTS = frozenset({'127.0.0.1', 'localhost', '::1'})
+IMAGE_LIMIT = 15 * 1024 * 1024
 
 
 class ServerCatalogError(ValueError):
@@ -72,9 +75,9 @@ def configuration(path=None):
         raise ServerCatalogError('SERVER_CONFIG_CONTRACT_INVALID')
     db = value.get('mysql', {})
     if (not re.fullmatch(r'[A-Za-z0-9_]+', db.get('database', '')) or not db.get('host')
-            or not db.get('user') or not db.get('password') or not Path(db.get('ssl_ca', '')).is_file()
-            or not isinstance(db.get('port', 3306), int)):
+            or not db.get('user') or not db.get('password') or not isinstance(db.get('port', 3306), int)):
         raise ServerCatalogError('MYSQL_TLS_CONFIG_REQUIRED')
+    mysql_ca(db)
     for name in ('embedding_model', 'preprocessing_version', 'scope'):
         if not isinstance(value.get(name), str) or not value[name]:
             raise ServerCatalogError('SERVER_CONFIG_INVALID')
@@ -83,15 +86,33 @@ def configuration(path=None):
     return value
 
 
+def mysql_ca(db):
+    """TLS CA path, or None only for a same-host development MySQL."""
+    ca = db.get('ssl_ca')
+    if ca is None and db.get('host') in LOCAL_HOSTS:
+        return None
+    if not isinstance(ca, str) or not Path(ca).is_file():
+        raise ServerCatalogError('MYSQL_TLS_CONFIG_REQUIRED')
+    return ca
+
+
+def mysql_options(db):
+    """Connection arguments; configuration() already checked that the CA file exists."""
+    import pymysql
+    ca = db.get('ssl_ca')
+    if ca is None and db.get('host') not in LOCAL_HOSTS:
+        raise ServerCatalogError('MYSQL_TLS_CONFIG_REQUIRED')
+    tls = dict(ssl_ca=ca, ssl_verify_cert=True, ssl_verify_identity=True) if ca is not None else {}
+    return dict(host=db['host'], port=db.get('port', 3306), user=db['user'], password=db['password'],
+                database=db['database'], charset='utf8mb4', autocommit=False, connect_timeout=5,
+                read_timeout=10, write_timeout=10, cursorclass=pymysql.cursors.DictCursor, **tls)
+
+
 @contextmanager
 def connect(config):
     import pymysql
-    db = config['mysql']
     try:
-        connection = pymysql.connect(host=db['host'], port=db.get('port', 3306), user=db['user'],
-            password=db['password'], database=db['database'], charset='utf8mb4', autocommit=False,
-            connect_timeout=5, read_timeout=10, write_timeout=10, cursorclass=pymysql.cursors.DictCursor,
-            ssl_ca=db['ssl_ca'], ssl_verify_cert=True, ssl_verify_identity=True)
+        connection = pymysql.connect(**mysql_options(config['mysql']))
     except pymysql.MySQLError:
         raise ServerCatalogError('MYSQL_UNAVAILABLE') from None
     try:
@@ -174,6 +195,19 @@ class MySQLSource:
                 yield self.vector_identity(row)
             after_image, after_embedding = rows[-1]['image_uuid'], rows[-1]['embedding_id']
 
+    def current_rows(self, pairs):
+        """Active links of (product_uuid, asset_id): a re-collected but identical photo keeps its asset."""
+        if not pairs or len(pairs) > 100 or any(not (UUID.fullmatch(p) and UUID.fullmatch(a)) for p, a in pairs):
+            raise ServerCatalogError('IMAGE_IDS_INVALID')
+        base = SELECT + ' WHERE e.model_version=%s AND e.preprocessing_version=%s AND e.dimension=%s AND pi.active=1'
+        params = (self.config['embedding_model'], self.config['preprocessing_version'], self.config['dimension'])
+        sql = base + ' AND (pi.product_id,pi.asset_id) IN (' + ','.join('(%s,%s)' for _ in pairs) + ') ORDER BY pi.id,e.id'
+        for row in self.all(sql, params + tuple(x for pair in pairs for x in pair)):
+            try:
+                yield self.vector_identity(row)
+            except ServerCatalogError:
+                continue  # a malformed vector reference only removes that row (the candidate becomes unavailable)
+
     @staticmethod
     def vector_identity(row):
         ref = parsed(row['vector_ref_json'])
@@ -226,11 +260,59 @@ def eligible(row):
     return approved(row['usage_review_json'], 'RECOMMENDATION') and approved(row['usage_policy_json'], 'RECOMMENDATION')
 
 
+BINDING_VERSION = 2
+# Collection metadata (updated_at, gold_snapshot_ref_json, source_refs_json, field_lineage_json,
+# raw_document_id, image row id, linked_at ...) changes on every re-collection even when nothing a
+# user sees changed. The binding therefore compares only what the catalog exposes or ranks on.
+CONTENT_EXCLUDED = {'image_id', 'image', 'metadata_source'}
+
+
+def content_hash(row):
+    value = product(row, '-', '-').model_dump(exclude=CONTENT_EXCLUDED)
+    return checksum(canonical(value).encode())
+
+
+def _manifest_checksum(index_manifest):
+    return checksum(canonical(parsed(index_manifest)).encode()) if index_manifest is not None else None
+
+
 def binding(row, index_id, index_manifest=None):
+    """Content binding (v2): identity is product + content-addressed asset, not the image row id."""
+    return dict(binding_version=BINDING_VERSION, image_uuid=row['image_uuid'], product_uuid=row['product_uuid'],
+                asset_id=row['asset_id'], image_checksum=row['image_checksum'], embedding_id=row['embedding_id'],
+                embedding_registry_id=row.get('embedding_registry_id', row['embedding_id']),
+                index_id=index_id, index_manifest_checksum=_manifest_checksum(index_manifest), content_hash=content_hash(row))
+
+
+def legacy_binding(row, index_id, index_manifest=None):
+    """Pre-v2 binding kept in stored results: exact row hash, located by image row id."""
     return dict(image_uuid=row['image_uuid'], product_uuid=row['product_uuid'], asset_id=row['asset_id'],
                 embedding_id=row['embedding_id'], embedding_registry_id=row.get('embedding_registry_id', row['embedding_id']),
-                index_id=index_id, index_manifest_checksum=checksum(canonical(parsed(index_manifest)).encode()) if index_manifest is not None else None,
+                index_id=index_id, index_manifest_checksum=_manifest_checksum(index_manifest),
                 row_hash=checksum(canonical(row).encode()))
+
+
+def _matches(row, active, expected):
+    if expected.get('binding_version') == BINDING_VERSION:
+        try:
+            current = binding(row, active['id'], active['manifest_json'])
+        except (ServerCatalogError, ValueError):
+            return False
+        return {**current, 'image_uuid': expected['image_uuid']} == expected
+    return legacy_binding(row, active['id'], active['manifest_json']) == expected
+
+
+def _approved_quietly(row, scope):
+    try:
+        return approved(row['usage_review_json'], scope) and approved(row['usage_policy_json'], scope)
+    except ServerCatalogError:
+        return False
+
+
+# Error codes callers and stored runs already know; finer reasons stay in guard_excluded.
+LEGACY_REASON = {'CURRENT_IMAGE_NOT_ELIGIBLE': 'CURRENT_PRODUCT_OR_INDEX_CHANGED',
+                 'CURRENT_CONTENT_CHANGED': 'CURRENT_PRODUCT_OR_INDEX_CHANGED',
+                 'PUBLICATION_REFERENCE_INVALID': 'CURRENT_PRODUCT_OR_INDEX_CHANGED'}
 
 
 class LiveGuard:
@@ -243,6 +325,81 @@ class LiveGuard:
             if active['id'] != index_id or checksum(canonical(parsed(active['manifest_json'])).encode()) != manifest_checksum:
                 raise ServerCatalogError('CURRENT_INDEX_CHANGED')
 
+    @staticmethod
+    def _inspect(source, active, bindings, scope):
+        """Per-binding verdicts against current rows: {image_uuid: (reason or None, current row or None)}.
+
+        v2 bindings find the active link of the same product and asset, so an identical photo that was
+        re-collected under a new image row still matches; legacy bindings keep the exact row lookup.
+        """
+        wanted = {b['image_uuid']: b for b in bindings}
+        if len(wanted) != len(bindings):
+            raise ServerCatalogError('DUPLICATE_SERVER_BINDING')
+        candidates = {uuid: [] for uuid in wanted}
+        legacy = [u for u, b in wanted.items() if b.get('binding_version') != BINDING_VERSION]
+        for start in range(0, len(legacy), 100):
+            for row in source.rows(legacy[start:start + 100]):
+                if row['image_uuid'] in candidates:
+                    candidates[row['image_uuid']].append(row)
+        modern = {}
+        for uuid, b in wanted.items():
+            if b.get('binding_version') == BINDING_VERSION:
+                modern.setdefault((b['product_uuid'], b['asset_id']), []).append(uuid)
+        pairs = list(modern)
+        for start in range(0, len(pairs), 100):
+            for row in source.current_rows(pairs[start:start + 100]):
+                for uuid in modern.get((row['product_uuid'], row['asset_id']), []):
+                    candidates[uuid].append(row)
+        plans, verdicts = {}, {}
+        for uuid, expected in wanted.items():
+            rows = [r for r in candidates[uuid] if r['embedding_id'] == expected['embedding_id']]
+            if expected.get('binding_version') != BINDING_VERSION and len(rows) > 1:
+                verdicts[uuid] = ('CURRENT_CONTENT_CHANGED', None)
+                continue
+            verdict = ('CURRENT_PRODUCT_OR_IMAGE_UNAVAILABLE', None)
+            for row in rows:
+                try:
+                    ok = eligible(row)
+                except ServerCatalogError:
+                    ok = False  # malformed approval data on one row excludes that item, not the request
+                if not ok:
+                    reason = 'CURRENT_IMAGE_NOT_ELIGIBLE'
+                elif not _matches(row, active, expected):
+                    reason = 'CURRENT_CONTENT_CHANGED'
+                elif scope != 'RECOMMENDATION' and not _approved_quietly(row, scope):
+                    reason = 'IMAGE_USAGE_NOT_APPROVED'
+                else:
+                    try:
+                        plan = parsed(row['gold_snapshot_ref_json'])['plan_id']
+                    except (ServerCatalogError, KeyError, TypeError):
+                        plan = None
+                    if not isinstance(plan, str):
+                        reason = 'PUBLICATION_REFERENCE_INVALID'
+                    else:
+                        if plan not in plans:
+                            plans[plan] = source.publication_complete(plan)
+                        reason = None if plans[plan] else 'PUBLICATION_NOT_COMPLETE'
+                verdict = (reason, row)
+                if reason is None:
+                    break
+            verdicts[uuid] = verdict
+        return verdicts
+
+    def check(self, bindings):
+        """Recommendation-time check that excludes only the stale items.
+
+        Raises when the whole catalog is unusable (active index changed or not ready);
+        otherwise returns {image_uuid: None (current) or item-level reason}.
+        """
+        if not bindings:
+            raise ServerCatalogError('SERVER_BINDINGS_REQUIRED')
+        with connect(self.config) as source:
+            active = source.index()
+            current = checksum(canonical(parsed(active['manifest_json'])).encode())
+            if any(b['index_id'] != active['id'] or b['index_manifest_checksum'] != current for b in bindings):
+                raise ServerCatalogError('CURRENT_INDEX_CHANGED')
+            return {uuid: reason for uuid, (reason, _) in self._inspect(source, active, bindings, 'RECOMMENDATION').items()}
+
     def validate(self, bindings, *, link=False, scope='RECOMMENDATION'):
         if scope not in {'RECOMMENDATION', 'GENERATION_REFERENCE'}:
             raise ServerCatalogError('USAGE_SCOPE_UNSUPPORTED')
@@ -250,25 +407,12 @@ class LiveGuard:
             raise ServerCatalogError('SERVER_BINDINGS_REQUIRED')
         with connect(self.config) as source:
             active = source.index()
-            wanted = {b['image_uuid']: b for b in bindings}
-            if len(wanted) != len(bindings):
-                raise ServerCatalogError('DUPLICATE_SERVER_BINDING')
-            rows = {}
-            for row in source.rows(list(wanted)):
-                expected = wanted[row['image_uuid']]
-                if row['embedding_id'] != expected['embedding_id']:
-                    continue
-                if row['image_uuid'] in rows or not eligible(row) or binding(row, active['id'], active['manifest_json']) != expected:
-                    raise ServerCatalogError('CURRENT_PRODUCT_OR_INDEX_CHANGED')
-                if scope != 'RECOMMENDATION' and not (approved(row['usage_review_json'], scope)
-                                                     and approved(row['usage_policy_json'], scope)):
-                    raise ServerCatalogError('IMAGE_USAGE_NOT_APPROVED')
-                snapshot = parsed(row['gold_snapshot_ref_json'])
-                if not source.publication_complete(snapshot['plan_id']):
-                    raise ServerCatalogError('PUBLICATION_NOT_COMPLETE')
-                rows[row['image_uuid']] = row
-            if set(rows) != set(wanted):
-                raise ServerCatalogError('CURRENT_PRODUCT_OR_IMAGE_UNAVAILABLE')
+            verdicts = self._inspect(source, active, bindings, scope)
+            failures = [LEGACY_REASON.get(reason, reason) for reason, _ in verdicts.values() if reason]
+            if failures:
+                # Same precedence as before: a current-row mismatch outranks a missing row.
+                raise ServerCatalogError(next((r for r in failures if r != 'CURRENT_PRODUCT_OR_IMAGE_UNAVAILABLE'), failures[0]))
+            rows = {uuid: row for uuid, (_, row) in verdicts.items()}
             if link:
                 if len(rows) != 1:
                     raise ServerCatalogError('LINK_TARGET_AMBIGUOUS')
@@ -346,6 +490,48 @@ class Garage:
         return png_bytes(self.original(row), allow_webp=True)[0]
 
 
+class LocalObjects:
+    """Development stand-in for Garage with the same original()/image() checks.
+
+    Keys are content-addressed files below one root; the bytes must match the MySQL asset checksum.
+    """
+    KEY = re.compile(r'images/([0-9a-f]{64})\.(png|jpg|jpeg|webp)')
+
+    def __init__(self, config):
+        cfg = config['objects']
+        self.root = Path(cfg.get('root', '')).resolve()
+        self.bucket = cfg.get('bucket')
+        if not isinstance(self.bucket, str) or not self.bucket or not self.root.is_dir():
+            raise ServerCatalogError('LOCAL_OBJECT_STORE_INVALID')
+
+    def original(self, row):
+        digest = row['image_checksum']
+        if row['bucket'] != self.bucket or not HEX.fullmatch(digest) or not self.KEY.fullmatch(row['object_key']):
+            raise ServerCatalogError('IMAGE_OBJECT_IDENTITY_INVALID')
+        target = (self.root / row['object_key']).resolve()
+        if not target.is_relative_to(self.root) or target.is_symlink() or not target.is_file():
+            raise ServerCatalogError('IMAGE_OBJECT_MISSING')
+        if target.stat().st_size > IMAGE_LIMIT:
+            raise ServerCatalogError('IMAGE_TOO_LARGE')
+        raw = target.read_bytes()
+        if checksum(raw) != digest:
+            raise ServerCatalogError('IMAGE_CHECKSUM_MISMATCH')
+        return raw
+
+    def image(self, row):
+        return png_bytes(self.original(row), allow_webp=True)[0]
+
+
+def object_store(config):
+    """Garage by default; a local folder only when the config names one explicitly."""
+    objects = config.get('objects')
+    if objects is None:
+        return Garage(config)
+    if not isinstance(objects, dict) or objects.get('kind') != 'local':
+        raise ServerCatalogError('OBJECT_STORE_KIND_UNSUPPORTED')
+    return LocalObjects(config)
+
+
 class DeltaVectors:
     """Read a fixed Delta export, never contact Spark during user requests."""
     def __init__(self, path, config):
@@ -380,8 +566,11 @@ class DeltaVectors:
         meta = self.rows.get(row['embedding_id'])
         ref = parsed(row['vector_ref_json'])
         m = self.manifest
+        # Append-only store: a row keeps the version it was first written at (mapping written_version);
+        # single-version exports have no written_version and require the export's own version.
         if (not meta or meta['image_checksum'] != row['image_checksum']
-                or ref.get('embedding_id') != row['embedding_id'] or ref.get('version') != m['delta_version']
+                or ref.get('embedding_id') != row['embedding_id']
+                or ref.get('version') != meta.get('written_version', m['delta_version'])
                 or ref.get('table') != 'silver.product_image_vectors' or ref.get('path') != m['delta_path']):
             raise ServerCatalogError('VECTOR_REFERENCE_MISMATCH')
         vector = self.vectors[meta['row']]
@@ -441,7 +630,8 @@ def export_snapshot(source, vectors, objects, output):
                 raise ServerCatalogError('PUBLICATION_NOT_COMPLETE')
             plans.add(plan_id)
         ref = parsed(row['vector_ref_json'])
-        if row['embedding_id'] not in vectors.rows or ref.get('version') != m['delta_version']:
+        meta = vectors.rows.get(row['embedding_id'])
+        if meta is None or ref.get('path') != m['delta_path'] or ref.get('version') != meta.get('written_version', m['delta_version']):
             continue  # A historical embedding outside the fixed export is not a candidate.
         vectors.vector(row)  # Corrupt or mismatched vectors must fail, not disappear.
         if row['image_uuid'] in chosen:
@@ -518,7 +708,8 @@ def registration_plan(source, vectors):
         registry_id = uuid5(NAMESPACE_URL, CONTRACT + ':' + image['asset_id'] + ':' + meta['embedding_id']).hex
         record = dict(id=registry_id, asset_id=image['asset_id'], image_checksum=image['image_checksum'],
             model_version=m['model_version'], preprocessing_version=m['preprocessing_version'], dimension=m['dimension'],
-            vector_ref_json=dict(table='silver.product_image_vectors', path=m['delta_path'], version=m['delta_version'],
+            vector_ref_json=dict(table='silver.product_image_vectors', path=m['delta_path'],
+                                 version=meta.get('written_version', m['delta_version']),
                                  embedding_id=meta['embedding_id']), status='READY', created_at=created_at)
         if image['asset_id'] in records and records[image['asset_id']] != record:
             raise ServerCatalogError('ASSET_VECTOR_IDENTITY_CONFLICT')
@@ -592,7 +783,7 @@ def main(argv=None):
             elif args.command == 'prepare-images':
                 if args.output is None:
                     raise ServerCatalogError('OUTPUT_REQUIRED')
-                print(canonical(prepare_images(source, Garage(cfg), args.output)))
+                print(canonical(prepare_images(source, object_store(cfg), args.output)))
             elif args.command == 'registration-plan':
                 if args.vectors is None:
                     raise ServerCatalogError('VECTOR_EXPORT_REQUIRED')
@@ -601,7 +792,7 @@ def main(argv=None):
                 if args.vectors is None or args.output is None:
                     raise ServerCatalogError('VECTOR_EXPORT_AND_OUTPUT_REQUIRED')
                 print(canonical(dict(status='EXPORTED', products=str(export_snapshot(
-                    source, DeltaVectors(args.vectors, cfg), Garage(cfg), args.output)))))
+                    source, DeltaVectors(args.vectors, cfg), object_store(cfg), args.output)))))
         return 0
     except Exception as exc:
         print(canonical(dict(status='FAILED', error_code=str(exc) if isinstance(exc, ServerCatalogError) else type(exc).__name__)))

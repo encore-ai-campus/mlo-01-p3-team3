@@ -1,0 +1,138 @@
+{
+ "failures": {
+  "files": {
+   "_detail_index/seen.jsonl": "f3676e7c8165c728928c332383f6d41d76ab7da9740b69e0e5e441d52f86bbfb",
+   "_image_index/image_downloads.jsonl": "d1152e81fbfbf223d400f622ba787b09bdcfbded1fded458137551e6df24b297",
+   "run0/checkpoint_events.jsonl": "1357dddcfbf32bd04c3bb8f55870e9c509138431438f3e7ca8e1e414c7ad02ed",
+   "run0/checkpoint_state.json": "3c727a14b4ee95be64885bc91d9f27540c2e8521467d6322f28d379c5131dd8c",
+   "run0/detail_reuse.json": "1526b803b27bebc556012b0f79456bb3cef8972d7eeeeaa9548a5edc9155412e",
+   "run0/media/download_report.json": "317ebac2672f08f2484fefd4963ebc5de8f2b3d70fde905b855690b1e9e9af15",
+   "run0/media/image_downloads.jsonl": "b83b039ea5cc985cca94cfd65677577827c3810606b901981bc09076e18cfef5",
+   "run0/media/image_resume.json": "4b8592f0700d1b121405d2aa8fdc589e90f89421bc3606d95ecd1cc854dc4fda",
+   "run0/media/image_retry.json": "7517b1597a28f5a95f6aecdd3277cb2552d2842edc8604f065b629bb1cbe0eae",
+   "run0/media/image_settings.json": "e9061e675ec805898609ede9087ef3223acef43d4dde127ae51e1d17ab66f108",
+   "run0/media/products_with_local_images.jsonl": "d48462890e07419aeb051790137dfa39fd9d7a52508b93b78d00803929ac11f3",
+   "run0/media/verification_report.json": "b1eca8182d63c60e8443a6173f16baaa0cf9181d6f16386e5d914fd7f751bbcd",
+   "run0/product_raw.jsonl": "61999fd01b8135b00357c40d561dbe06c3f114d9803a4568a6295aa3c8a50b7c",
+   "run0/products.jsonl": "767afda7551274630284e1cf82e320b7305d3b7107f9e2872fe116b1e48d8621",
+   "run0/run_report.json": "7f2fd2f52b94f84ea2ae800e3e27d1b2296b7a00a8e74eabf5b936a21c2f9040"
+  },
+  "gets": null
+ },
+ "reprocess_failures": {
+  "files": {
+   "00000000-0000-0000-0000-000000000005/product_raw.jsonl": "0351d573088d3da918c8b34ab88b8f7fbefbb94098180338e15d17be07179198",
+   "00000000-0000-0000-0000-000000000005/products.jsonl": "27efa3cd2b4a2463d326dec59452f884c8e2328e9a0a34b4aadb83b4c9b19e38",
+   "00000000-0000-0000-0000-000000000005/run_report.json": "d1d745380990fc0eb5c5331ea66dc015199708a6d46e88ee92c1dd8daa924c3f"
+  },
+  "gets": null
+ },
+ "reprocess_reuse": {
+  "files": {
+   "00000000-0000-0000-0000-000000000004/product_raw.jsonl": "e288685a6baef6f6e86796133f03d4bb26a9a73f17533de936d426b2a10f0f89",
+   "00000000-0000-0000-0000-000000000004/products.jsonl": "48b6398965bc996c3352abbddb08d490792b625f26be30bfc52d984ef51c04b5",
+   "00000000-0000-0000-0000-000000000004/run_report.json": "c138ac10f8ba6ba338d801b724f98952cb80253035ba41cd7e17ba0bca4fd626"
+  },
+  "gets": null
+ },
+ "resume_detail": {
+  "files": {
+   "_detail_index/seen.jsonl": "1be3bfc01257f276e43104e83709413582aaf18b717031c5a65de27a2187234f",
+   "_image_index/image_downloads.jsonl": "4632578eb09ba777bb342fa0f8c914361854a80dd07371ab84f93964771e9436",
+   "run0/checkpoint_events.jsonl": "c21019e25354988c422b26f893f8704819f2f2991f02dd877b7793769ee8b01b",
+   "run0/checkpoint_state.json": "ae0e5f8f3f2a9079b663b22e12ed834a088103c2bf80315d621079a70c6c2f5d",
+   "run0/detail_reuse.json": "1526b803b27bebc556012b0f79456bb3cef8972d7eeeeaa9548a5edc9155412e",
+   "run0/media/download_report.json": "544adb6f7f054f7e6e24f8459266955bc79ee1f7593fd78268cfff720435c475",
+   "run0/media/image_downloads.jsonl": "d461a8b80fb7057854104f796f7eb298ede46956614fe4635e6e82aab73a4a71",
+   "run0/media/image_resume.json": "f470a4621bf84b9bb0778294461f4b7ef5c3cf740f2889d2f7759aba1ba87da8",
+   "run0/media/image_retry.json": "3652d59fc271fd8de764d6b664527683d4f0f3dd0b282820985d4b3e93a27a8b",
+   "run0/media/image_settings.json": "e9061e675ec805898609ede9087ef3223acef43d4dde127ae51e1d17ab66f108",
+   "run0/media/products_with_local_images.jsonl": "8298b648f408fe54eb53884c9ea3bb32153540c49bf737f9fb5b8475bc8232ca",
+   "run0/media/verification_report.json": "9b5afe39927bff8fd3df9d7cf17f1774dacc9e3f2d68f392e891eba7e29ef326",
+   "run0/product_raw.jsonl": "de295815511a98beca5635f0ed3882468d4f4965572cf0f9519078b60f693ae4",
+   "run0/products.jsonl": "c5f4920e266842b321d9bd826536f9bf5bdac9f67823023b22d151c5d32a9cac",
+   "run0/run_report.json": "b63589c893cb4fd6196e2cbbf82a3acc2463477bc3485e7bd1e29f69dc2ddb38"
+  },
+  "gets": null
+ },
+ "resume_images": {
+  "files": {
+   "_detail_index/seen.jsonl": "1be3bfc01257f276e43104e83709413582aaf18b717031c5a65de27a2187234f",
+   "_image_index/image_downloads.jsonl": "59b75d25628eef0879614a3274047bd872a8587998090d1de67338673ed183c2",
+   "run0/checkpoint_events.jsonl": "ee93aef61d55a341c3399e3ebd7c5125052c15b1a10aa8ccf0ab06a309ee2d23",
+   "run0/checkpoint_state.json": "23a5db07e26a4430ea3e4aed499730c7e9639006e62d662f21e14858a2b7e155",
+   "run0/detail_reuse.json": "1526b803b27bebc556012b0f79456bb3cef8972d7eeeeaa9548a5edc9155412e",
+   "run0/media/download_report.json": "55fe4121b6b885997ce4d3b7cf0dfcfac3d69dded17502f8b17b02db98a3f345",
+   "run0/media/image_downloads.jsonl": "8a109250729ca569c7c54110b80efadeee1b99277f4bf80dc73c3e5de91e2524",
+   "run0/media/image_resume.json": "8b1a61162b9bf7009f3eecbf527f947ef221c64dae2cebd2e3dac3d45c4ecbd1",
+   "run0/media/image_retry.json": "6e71b8d9c312087d32d16b607c3bdc732357789b9ed184af51c4eb843ce77f80",
+   "run0/media/image_settings.json": "e9061e675ec805898609ede9087ef3223acef43d4dde127ae51e1d17ab66f108",
+   "run0/media/products_with_local_images.jsonl": "e8a9f1d1d20b677af264f6795797b23c091ec6530bb4e171ef62fc8f9901f82e",
+   "run0/media/verification_report.json": "9b5afe39927bff8fd3df9d7cf17f1774dacc9e3f2d68f392e891eba7e29ef326",
+   "run0/product_raw.jsonl": "de295815511a98beca5635f0ed3882468d4f4965572cf0f9519078b60f693ae4",
+   "run0/products.jsonl": "c5f4920e266842b321d9bd826536f9bf5bdac9f67823023b22d151c5d32a9cac",
+   "run0/run_report.json": "d0cbbec16d2f51f253d322407589c5598e01926e0caac661f4ae993f9e30833d"
+  },
+  "gets": null
+ },
+ "resume_listing": {
+  "files": {
+   "_detail_index/seen.jsonl": "1be3bfc01257f276e43104e83709413582aaf18b717031c5a65de27a2187234f",
+   "_image_index/image_downloads.jsonl": "a88eabffc17edf5a4c0b4a2bb89a37a709d66ff01895171ef74bca45e11219e5",
+   "run0/checkpoint_events.jsonl": "6432409bef17798258a6a59a998d13edf4748c954f0759d00ff7146bef1f27d0",
+   "run0/checkpoint_state.json": "6a938e467a040aeef31867f70d7bbd270c72d8c229eeab1cde3a604db6374b58",
+   "run0/detail_reuse.json": "1526b803b27bebc556012b0f79456bb3cef8972d7eeeeaa9548a5edc9155412e",
+   "run0/media/download_report.json": "48f14d8634ffd2ba0cbef92ad2ad2e083ee8b42eda09d31f02f294dac000d19f",
+   "run0/media/image_downloads.jsonl": "e281a3b07cdfda6b3a121895946b443a3e37bfa7ea785c126144d1140d812fa6",
+   "run0/media/image_resume.json": "d5c5ddc4224a5742ca75bee368dc60cb9d3280c070756d5c2af4950a500ffa1b",
+   "run0/media/image_retry.json": "9e4b074828fa0c3f6142c3432b782307a2fe82089dd510e3b331ef69dfa2bd34",
+   "run0/media/image_settings.json": "e9061e675ec805898609ede9087ef3223acef43d4dde127ae51e1d17ab66f108",
+   "run0/media/products_with_local_images.jsonl": "fc58bf2e92448ae05ad22b69bf696de179c1b82db37054f500d13f9b6e010c4a",
+   "run0/media/verification_report.json": "9b5afe39927bff8fd3df9d7cf17f1774dacc9e3f2d68f392e891eba7e29ef326",
+   "run0/product_raw.jsonl": "de295815511a98beca5635f0ed3882468d4f4965572cf0f9519078b60f693ae4",
+   "run0/products.jsonl": "c5f4920e266842b321d9bd826536f9bf5bdac9f67823023b22d151c5d32a9cac",
+   "run0/run_report.json": "22cc982b79697a333d28946bef186c444220e2733b7ccd98804300d05f576b81"
+  },
+  "gets": null
+ },
+ "reuse": {
+  "files": {
+   "_detail_index/seen.jsonl": "2808de26f2de5592c809209f5f7ccfe0e6b47bf631fe3c0aace9a0f79c564bdd",
+   "_image_index/image_downloads.jsonl": "9058dc6a666835c26e2b23631f07c19561a1facefd633737eccbf285f9678b85",
+   "run0/checkpoint_events.jsonl": "95ba4b40ad870154ca2f11eafe4f1bf85525bf4345591cfe5e1c06724c80ecb2",
+   "run0/checkpoint_state.json": "4cf21cce480e5185d95283c5e12889f1b9b647f89447d25847a572805a7291d7",
+   "run0/detail_reuse.json": "1526b803b27bebc556012b0f79456bb3cef8972d7eeeeaa9548a5edc9155412e",
+   "run0/media/download_report.json": "564a8bcc92b0ab8dbbfdf5a4d5c16710aed52135f468d2b1f33e4554183d9f21",
+   "run0/media/image_downloads.jsonl": "3aaedb8f48d22f0e37f4ff298f5b3f0ffdf9db7f289c46c03143fc903f0941c4",
+   "run0/media/image_resume.json": "d9dcd409e7faed375902d79abb262e6b38575caa309edf1d8b957bc82f3b1d12",
+   "run0/media/image_retry.json": "0a73403398dcd92ad4596b54bf63fdd36231883c0f297540333a604298a4dac1",
+   "run0/media/image_settings.json": "e9061e675ec805898609ede9087ef3223acef43d4dde127ae51e1d17ab66f108",
+   "run0/media/products_with_local_images.jsonl": "a4bb0b95eaac47bee6696bac456cd77ff97c6f328024363e324a813cb3bbf2dd",
+   "run0/media/verification_report.json": "9b5afe39927bff8fd3df9d7cf17f1774dacc9e3f2d68f392e891eba7e29ef326",
+   "run0/product_raw.jsonl": "de295815511a98beca5635f0ed3882468d4f4965572cf0f9519078b60f693ae4",
+   "run0/products.jsonl": "c5f4920e266842b321d9bd826536f9bf5bdac9f67823023b22d151c5d32a9cac",
+   "run0/run_report.json": "2b79e10ac69d1ae270e05451b925141118bd194bc7ed2b9a1d41740f99971807",
+   "run1/checkpoint_events.jsonl": "934ebd9f1d9aab0891b35fceb41c646c3567ac94e7157cfefe872b1e32374096",
+   "run1/checkpoint_state.json": "a0527d147ff4d21eb9ba65bbc149499f74cabba7f7d54a5e195dbc90ba01129c",
+   "run1/detail_reuse.json": "af76d95c221d0e914ba28abcbdbf65ab0830b668761c16479ae58751c160c380",
+   "run1/media/download_report.json": "1fe4dcef735cb0da73a06df5c457378877ae5c7426d798feafa61a5f7246be1a",
+   "run1/media/image_downloads.jsonl": "98d152a2ff1e40a059507b37e32893daa8ec1278c18ff379a01826702a975816",
+   "run1/media/image_resume.json": "f9b1ea97fc1e74c587f34bcbe199a288710b3f1c31d850b2cba59341c9b6fa48",
+   "run1/media/image_retry.json": "1254ca19c9360d5942876bb57f58748b9f33be8be9e23fa744d89b1d9dc0ac68",
+   "run1/media/image_settings.json": "927a1406ee48ed51e3691276a50646db3509bd979eab466223419837dc71b198",
+   "run1/media/products_with_local_images.jsonl": "eb794546b24caf8846deac28ae8023d340a536ff0dba3b3a66aab79eaba326d2",
+   "run1/media/verification_report.json": "6a41b2be46e60ce57d71f6d7d58b9bf8cef73df86508de827060d9ae5c1b92f0",
+   "run1/product_raw.jsonl": "c56b9c8a243c8c6e7c62b8921e831f8f5229249beb7194b17358e7f732d14528",
+   "run1/products.jsonl": "a939b3c33684b2c8e0b9e844f4a1fba2ee6d3fddf0a4a0071c2513414c054158",
+   "run1/run_report.json": "b215bd5f27222aa91e5113ad772a1ead0edac7acb07d4df662f1cface43e76b4"
+  },
+  "gets": [
+   "https://prod.danawa.com/info/?pcode=12",
+   "https://prod.danawa.com/info/?pcode=15",
+   "https://img.example/12/2.png",
+   "https://img.example/15/0.png",
+   "https://img.example/15/1.png",
+   "https://img.example/15/2.png"
+  ]
+ }
+}

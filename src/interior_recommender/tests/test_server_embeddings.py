@@ -7,7 +7,7 @@ from PIL import Image
 from interior_recommender.assets import checksum, read_json
 from interior_recommender.catalog.batch_embedding import BatchEmbedding, create_batch
 from interior_recommender.catalog.server_embeddings import completed, convert, pixel_checksum
-from interior_recommender.config import Settings
+from interior_recommender.config import GEMINI_EMBEDDING, Settings
 from interior_recommender.tests.test_pipeline import FakeAdapter
 
 
@@ -17,9 +17,9 @@ def test_webp_original_checksum_and_completed_batch_are_preserved_for_delta(tmp_
     source = tmp_path / 'images'
     source.mkdir()
     (source / 'product.webp').write_bytes(raw.getvalue())
-    batch = create_batch(source, tmp_path / 'batch', Settings())
+    batch = create_batch(source, tmp_path / 'batch', Settings(**GEMINI_EMBEDDING))
     adapter = FakeAdapter()
-    BatchEmbedding(batch, lambda _: adapter).run(source, Settings(), progress=lambda _: None)
+    BatchEmbedding(batch, lambda _: adapter).run(source, Settings(**GEMINI_EMBEDDING), progress=lambda _: None)
     before = dict(adapter.calls)
     values = list(completed(batch / 'index.json'))
     assert len(values) == 1 and values[0]['image_checksum'] == checksum(raw.getvalue())

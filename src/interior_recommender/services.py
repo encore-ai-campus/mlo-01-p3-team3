@@ -107,7 +107,8 @@ def scene_plan_prompt(request):
     return (interpretation_prompt(request) +
             " Also return search_terms as a list of explicitly requested furniture subtype or semantic "
             "requirements not already covered by category/color/material/shape; preserve negation such as "
-            "without armrests. Return an empty list if there are no additional supported requirements. "
+            "without armrests. Write search_terms in English only, translating Korean or any other language. "
+            "Return an empty list if there are no additional supported requirements. "
             "Do not write a search query or search_text: application code composes it. Return placement_intent describing "
             "where it should go, and keep_elements listing visible room elements to preserve. "
             "Classify sketch_role as PLACEMENT_ONLY, FURNITURE_SHAPE, NONE or UNCERTAIN. "

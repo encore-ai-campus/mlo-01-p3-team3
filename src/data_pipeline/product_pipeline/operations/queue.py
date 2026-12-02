@@ -14,7 +14,7 @@ from ..contracts import digest, now, utc
 from ..errors import Conflict, PipelineError
 from ..files import atomic_json, lock, read_json
 
-KINDS = {'INGEST', 'PUBLISH', 'RECEIVE', 'RECONCILE', 'FLOW'}
+KINDS = {'INGEST', 'PUBLISH', 'RECEIVE', 'RECONCILE', 'FLOW', 'REEVALUATE'}
 TERMINAL = {'SUCCEEDED', 'RETRY_EXHAUSTED', 'QUARANTINED'}
 
 
@@ -139,7 +139,7 @@ class Queue:
                     if handler is None:raise PipelineError('QUEUE_HANDLER_UNSUPPORTED')
                     result=handler(row['spec'])
                 except Exception as exc:
-                    from ..runner import retryable as transient
+                    from ..retry import retryable as transient
                     code=exc.code if isinstance(exc,PipelineError) else type(exc).__name__
                     sql_retry=False
                     provider_retry=False;retry_after=getattr(exc,'retry_after_seconds',None)
