@@ -20,6 +20,10 @@ def prepare(tmp_path):
 
 
 def test_cli_start_select_embed(tmp_path, monkeypatch, capsys):
+    # The template file pipeline keeps the Gemini embedding contract of its fake adapter.
+    monkeypatch.setenv("AI_EMBEDDING_MODEL", "gemini-embedding-2")
+    monkeypatch.setenv("AI_EMBEDDING_DIMENSION", "768")
+    monkeypatch.setenv("AI_EMBEDDING_PREPROCESSING", "exif-rgb-fit1024-png-l2-v1")
     adapter = FakeAdapter()
     monkeypatch.setattr(cli, "ModelAdapter", lambda _: adapter)
     assert cli.main(prepare(tmp_path)) == 0

@@ -1,3 +1,5 @@
 Django>=5.2,<5.3
 Pillow>=11.3,<13
 -e ../interior_recommender
+# Local open_clip query/image embedding (default model). CPU-only torch from the PyTorch index.
+-r ../interior_recommender/requirements-local-embedding.lock.txt

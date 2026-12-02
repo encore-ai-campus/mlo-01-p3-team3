@@ -12,7 +12,7 @@
 
 멀티모달 API는 사진·텍스트·스케치의 의미·공간 관계·배치·크기 근거를 해석한다. 코드는 requirements/room_context/placement/size_estimate의 형식·수치·좌표·참조 존재를 검증하고 근거 유형에 따라 크기 필터/점수 사용을 제한한다. 코드 검증을 시각적 사실 검증으로 표현하지 않는다. 상품 규격·가격·URL은 확인된 원장에서만 조회한다.
 
-이미지 생성 API, 참조 템플릿 분석, 생성 후 비교 API를 신규 추천에 호출하지 않는다. 임베딩은 외부 API를 유지하고 광고 서버가 검색 질의를 조립한다. 모델 식별자·계정 접근·지원 입력/차원·전송 범위는 구현 전에 확인하며 이름 선택을 실제 호출 완료로 기록하지 않는다.
+이미지 생성 API, 참조 템플릿 분석, 생성 후 비교 API를 신규 추천에 호출하지 않는다. 임베딩은 2026-11-03부터 로컬 공개 모델 open_clip ViT-B-32(512차원, 영어 전용 텍스트 인코더)를 사용하고 광고 서버가 검색 질의를 조립한다. 해석 단계는 검색어를 영어로 낸다. 모델 식별자·계정 접근·지원 입력/차원·전송 범위는 구현 전에 확인하며 이름 선택을 실제 호출 완료로 기록하지 않는다.
 
 ## 요청과 상태
 
@@ -26,7 +26,7 @@ RECEIVED→BRONZE_PENDING→INTERPRETING→VALIDATING→SEARCHING→COMPLETED �
 
 ## 이번 운영 추천과 후속 고도화
 
-초기 추천은 라벨 없이 scikit-learn `cosine_similarity`와 수동 초기 가중치로 수행한다. `weighted-content-v1`은 선호 색상이 있으면 `0.85 × 유사도 + 0.15 × 색상 일치`, 없으면 유사도만 사용한다. 필수 조건 불일치는 제외하고 결측·미지원 필수 조건은 UNKNOWN 목록으로 분리한다. 가중치는 학습값이 아니며 점수는 확률이 아니다. 사람의 6만 이미지 전수 적합/부적합 라벨링·LogisticRegression 학습·직렬화 모델 파일은 초기 실행 조건이 아니다. 반응 자료를 충분히 확보한 뒤 지도학습을 별도 평가한다.
+초기 추천은 라벨 없이 scikit-learn `cosine_similarity`와 수동 초기 가중치로 수행한다. `weighted-content-v1`은 선호 색상이 있으면 `0.85 × 유사도 + 0.15 × 색상 일치`, 없으면 유사도만 사용한다(최초 값). 2026-11-04부터 기본값은 `0.95 × 유사도 + 0.05 × 색상 일치`, `interior-content-v3`의 방 특징 비중 0.05다. 근거는 [방 특징 추천](../interior-recommender/interior-ranking.md#점수와-결측)의 판정 평가를 따른다. 필수 조건 불일치는 제외하고 결측·미지원 필수 조건은 UNKNOWN 목록으로 분리한다. 가중치는 학습값이 아니며 점수는 확률이 아니다. 사람의 6만 이미지 전수 적합/부적합 라벨링·LogisticRegression 학습·직렬화 모델 파일은 초기 실행 조건이 아니다. 반응 자료를 충분히 확보한 뒤 지도학습을 별도 평가한다.
 
 로컬 구현은 `src/interior_recommender/recommendation.py`와 `src/interior_recommender/web/direct.py`다. `python -m interior_recommender.web` 기본 경로가 직접 추천이며 기존 Canvas의 `POST /api/runs`를 재사용한다. 해석 1회와 질의 임베딩 1회를 기본으로 하며 성공 receipt를 재사용한다. 별도 입력 절차·템플릿 선택·이미지 생성은 없다. 실제 DB·Kafka·Delta Bronze·광고 서버 HTTP·FAISS·상품 링크 검증 API 통합 및 운영 배포는 아직 미구현이다. 논리 서비스 계약을 로컬 파일 구현 완료와 혼동하지 않는다.
 
@@ -112,7 +112,7 @@ Application은 소유자 권한과 요청 맥락을 검증한다. 템플릿 선�
 
 상품 이미지 분석은 핵심 흐름 이후 보조 기능으로 연결한다. 색상·재질 등 해석을 확장하면 추정값으로 구분하고 3차 성공 조건에 추가하지 않는다.
 
-AI API Consumer는 Django와 같은 Application 서버(app-01)에서 실행하되 웹 요청 프로세스와 분리한다. 같은 코드베이스의 Django 관리 명령으로 구현하고 별도 컨테이너나 systemd 서비스로 관리할 수 있다. 웹 서버 시작 시 Consumer를 함께 실행하지 않는다. 이 프로세스는 모델을 호스팅하지 않으며 실제 추론은 외부 API 제공처에서 수행한다. 모델 가중치와 GPU 및 AI 전용 VM은 배치하지 않는다.
+AI API Consumer는 Django와 같은 Application 서버(app-01)에서 실행하되 웹 요청 프로세스와 분리한다. 같은 코드베이스의 Django 관리 명령으로 구현하고 별도 컨테이너나 systemd 서비스로 관리할 수 있다. 웹 서버 시작 시 Consumer를 함께 실행하지 않는다. 입력 해석·생성 추론은 외부 API 제공처에서 수행한다. 임베딩만 로컬 open_clip ViT-B-32 가중치를 프로세스당 한 번 로드해 CPU로 실행한다(2026-11-03 결정). GPU와 AI 전용 VM은 배치하지 않는다.
 
 ```text
 Application 서버(app-01)

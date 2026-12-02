@@ -51,7 +51,8 @@ def fixture(tmp_path):
         vector_ref_json=dict(table='silver.product_image_vectors', path=manifest['delta_path'], version=1, embedding_id='e'*32))
     index = dict(id='4'*32, manifest_json={'vector_export_checksum': checksum(canonical(manifest).encode())})
     source = SimpleNamespace(config=cfg, health=lambda: {'has_products': 1}, index=lambda: index,
-                             rows=lambda *args: iter([row]), publication_complete=lambda p: True)
+                             rows=lambda *args: iter([row]), current_rows=lambda pairs: iter([row]),
+                             publication_complete=lambda p: True)
     objects = SimpleNamespace(image=lambda r: image)
     return SimpleNamespace(config=cfg, image=image, row=row, vectors=DeltaVectors(vec / 'manifest.json', cfg),
                            manifest=manifest, source=source, objects=objects, index=index)
@@ -62,6 +63,7 @@ def test_server_snapshot_runs_existing_cpu_recommendation_and_preserves_binding(
     path = export_snapshot(f.source, f.vectors, f.objects, tmp_path / 'catalog')
     index = ProductIndex.load(path, server_config=f.config)
     guard = MagicMock()
+    guard.check.side_effect = lambda bindings: {b['image_uuid']: None for b in bindings}
     index.live_guard = guard
     result = index.rank([1] + [0]*767, RecommendationContext(decision='ACCEPTED', category_code='CHAIR'))
     assert result['items'][0]['product_id'] == 'danawa:11'
@@ -69,7 +71,8 @@ def test_server_snapshot_runs_existing_cpu_recommendation_and_preserves_binding(
     assert result['items'][0]['metadata']['color'] == 'white'
     assert result['items'][0]['server_binding']['asset_id'] == '3'*32
     assert result['catalog_source']['delta_version'] == 1
-    guard.validate.assert_called_once()
+    guard.check.assert_called_once()
+    assert result['guard_excluded']['count'] == 0
     empty = index.rank([1] + [0]*767, RecommendationContext(decision='ACCEPTED', category_code='SOFA'))
     assert empty['items'] == [] and empty['unverified_items'] == []
     guard.validate_index.assert_called_once()
@@ -256,3 +259,107 @@ def test_same_index_id_with_changed_manifest_is_not_silently_reused(fixture, mon
         LiveGuard(f.config).validate([expected])
     with pytest.raises(ServerCatalogError, match='CURRENT_INDEX_CHANGED'):
         LiveGuard(f.config).validate_index(expected['index_id'], expected['index_manifest_checksum'])
+
+
+def _connect_to(monkeypatch, source):
+    from contextlib import contextmanager
+    @contextmanager
+    def fake(config):
+        yield source
+    monkeypatch.setattr(server, 'connect', fake)
+
+
+def _recollected(row, **changes):
+    """Same photo and content collected again: new image row id and collection metadata only."""
+    new = copy.deepcopy(row)
+    new.update(image_uuid='9'*32, source_version='source-v2', image_relation_key='relation-v2',
+               gold_snapshot_ref_json={'plan_id': 'b'*64}, field_lineage_json={'name': 'raw-2'})
+    new.update(changes)
+    return new
+
+
+def test_identical_recollection_passes_but_content_or_photo_change_is_excluded(fixture, monkeypatch):
+    f = fixture
+    expected = binding(f.row, f.index['id'], f.index['manifest_json'])
+    assert expected['binding_version'] == 2 and 'row_hash' not in expected
+    current = {'row': _recollected(f.row)}
+    f.source.current_rows = lambda pairs: iter([current['row']] if (current['row']['product_uuid'], current['row']['asset_id']) in pairs else [])
+    f.source.rows = lambda *args: iter([])  # the old image row id is gone
+    _connect_to(monkeypatch, f.source)
+    guard = LiveGuard(f.config)
+    assert guard.check([expected]) == {expected['image_uuid']: None}
+    guard.validate([expected])
+    current['row'] = _recollected(f.row, price_krw=9000)
+    assert guard.check([expected]) == {expected['image_uuid']: 'CURRENT_CONTENT_CHANGED'}
+    with pytest.raises(ServerCatalogError, match='CURRENT_PRODUCT_OR_INDEX_CHANGED'):
+        guard.validate([expected])
+    current['row'] = _recollected(f.row, asset_id='8'*32, image_checksum='d'*64)  # different photo, different asset
+    assert guard.check([expected]) == {expected['image_uuid']: 'CURRENT_PRODUCT_OR_IMAGE_UNAVAILABLE'}
+    current['row'] = _recollected(f.row, usage_review_json={'workflow': 'DIRECT_ETL', 'review_required': False},
+                                  gold_recommendation_approved=0)
+    assert guard.check([expected]) == {expected['image_uuid']: 'CURRENT_IMAGE_NOT_ELIGIBLE'}
+
+
+def test_unapproved_new_row_is_replaced_by_next_product_on_return(fixture, tmp_path, monkeypatch):
+    f = fixture
+    second = copy.deepcopy(f.row)
+    second.update(product_uuid='5'*32, product_key='danawa:12', source_product_id='12', name='두번째 의자',
+                  comparison_url='https://prod.danawa.com/info/?pcode=12', image_uuid='6'*32)
+    rows = [f.row, second]
+    f.source.rows = lambda *args: iter(rows)
+    path = export_snapshot(f.source, f.vectors, f.objects, tmp_path / 'catalog')
+    # Both share one asset and vector here, so the order comes from product_id; re-collection then
+    # replaces the first product's link with a still-unapproved row.
+    stale = _recollected(f.row, usage_review_json={'workflow': 'DIRECT_ETL', 'review_required': False})
+    live = [stale, second]
+    f.source.current_rows = lambda pairs: iter([r for r in live if (r['product_uuid'], r['asset_id']) in pairs])
+    _connect_to(monkeypatch, f.source)
+    index = ProductIndex.load(path, server_config=f.config)
+    result = index.rank([1] + [0]*767, RecommendationContext(decision='ACCEPTED', category_code='CHAIR'))
+    assert [i['product_id'] for i in result['items']] == ['danawa:12']
+    assert result['guard_excluded']['reasons'] == {'CURRENT_IMAGE_NOT_ELIGIBLE': 1}
+
+
+def test_changed_active_index_fails_the_whole_request(fixture, monkeypatch):
+    f = fixture
+    expected = binding(f.row, f.index['id'], f.index['manifest_json'])
+    _connect_to(monkeypatch, f.source)
+    f.index['id'] = '7'*32
+    with pytest.raises(ServerCatalogError, match='CURRENT_INDEX_CHANGED'):
+        LiveGuard(f.config).check([expected])
+
+
+def test_legacy_row_hash_binding_still_requires_the_exact_row(fixture, monkeypatch):
+    f = fixture
+    old = server.legacy_binding(f.row, f.index['id'], f.index['manifest_json'])
+    _connect_to(monkeypatch, f.source)
+    guard = LiveGuard(f.config)
+    assert guard.check([old]) == {old['image_uuid']: None}
+    f.row['field_lineage_json'] = {'name': 'raw-2'}  # metadata-only change still breaks a legacy binding
+    assert guard.check([old]) == {old['image_uuid']: 'CURRENT_CONTENT_CHANGED'}
+
+
+def test_malformed_current_approval_excludes_only_that_item(fixture, monkeypatch):
+    f = fixture
+    expected = binding(f.row, f.index['id'], f.index['manifest_json'])
+    _connect_to(monkeypatch, f.source)
+    f.row['usage_review_json'] = dict(f.row['usage_review_json'], valid_from='not-a-time')
+    assert LiveGuard(f.config).check([expected]) == {expected['image_uuid']: 'CURRENT_IMAGE_NOT_ELIGIBLE'}
+
+
+def test_malformed_publication_reference_excludes_only_that_item(fixture, monkeypatch):
+    f = fixture
+    expected = binding(f.row, f.index['id'], f.index['manifest_json'])
+    _connect_to(monkeypatch, f.source)
+    f.row['gold_snapshot_ref_json'] = {'not_plan': 1}
+    assert LiveGuard(f.config).check([expected]) == {expected['image_uuid']: 'PUBLICATION_REFERENCE_INVALID'}
+
+
+def test_current_rows_skip_malformed_vector_reference(fixture):
+    f = fixture
+    good, bad = copy.deepcopy(f.row), copy.deepcopy(f.row)
+    bad['vector_ref_json'] = {'table': 'x'}
+    source = server.MySQLSource(None, f.config)
+    source.all = lambda sql, params=(): [bad, good]
+    rows = list(source.current_rows([(f.row['product_uuid'], f.row['asset_id'])]))
+    assert len(rows) == 1 and rows[0]['embedding_id'] == 'e'*32

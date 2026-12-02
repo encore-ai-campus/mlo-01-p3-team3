@@ -1,3 +1,5 @@
+# Default embedding model (local open_clip, CPU-only torch from the PyTorch index).
+-r requirements-local-embedding.lock.txt
 annotated-types==0.8.0
 anyio==4.15.1
 asgiref==3.12.1

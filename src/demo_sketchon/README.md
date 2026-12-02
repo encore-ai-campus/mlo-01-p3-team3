@@ -47,7 +47,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe manage.py runserver 127.0.0.1:8003
 ```
 
-Python과 Pillow가 설치된 환경이 필요합니다. 기존 검증 환경은 Python 3.14.6이며 의존성 범위는 `requirements.txt`를 따릅니다. 이동해 온 `.venv`가 실행되지 않거나 다른 PC에서 시작할 때는 위 명령으로 해당 위치에 가상환경을 구성합니다. `python`을 찾지 못하면 설치된 Python 실행 파일 경로 또는 `py -3`을 사용하세요. 이동 전에 실행한 서버는 종료한 뒤 새 경로에서 다시 실행해야 합니다.
+Python과 Pillow가 설치된 환경이 필요합니다. 기존 검증 환경은 Python 3.14.6이며 의존성 범위는 `requirements.txt`를 따릅니다. `requirements.txt`는 기본 임베딩 모델(로컬 open_clip)용 CPU 전용 torch·open_clip을 포함하며 설치 용량이 약 1GB, 처음 실행할 때 가중치 약 0.6GB를 `HF_HOME`에 받습니다. 이동해 온 `.venv`가 실행되지 않거나 다른 PC에서 시작할 때는 위 명령으로 해당 위치에 가상환경을 구성합니다. `python`을 찾지 못하면 설치된 Python 실행 파일 경로 또는 `py -3`을 사용하세요. 이동 전에 실행한 서버는 종료한 뒤 새 경로에서 다시 실행해야 합니다.
 
 PC에서 <http://127.0.0.1:8003>에 접속합니다. 가상환경을 활성화하지 않아도 위 명령을 그대로 실행할 수 있습니다. 기존 게임 서버·광고 서버·MySQL·Kafka·Spark 실행은 필요하지 않습니다.
 

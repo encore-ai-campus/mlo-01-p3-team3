@@ -51,7 +51,7 @@ def test_missing_room_or_product_features_never_fabricate_a_match(tmp_path):
     assert idx.rank([1, 0], context)["items"][0]["score"] == pytest.approx(1)
     context.room_profile = profile(palette=["white"], materials=["wood"])
     item = idx.rank([1, 0], context)["items"][0]
-    assert item["score"] == pytest.approx(.8)
+    assert item["score"] == pytest.approx(1 - RankingPolicy().room_weight)
     assert item["score_components"]["room_compatibility"] == 0
     assert all(v["state"] == "UNKNOWN" for v in item["interior_match"]["checks"].values())
 

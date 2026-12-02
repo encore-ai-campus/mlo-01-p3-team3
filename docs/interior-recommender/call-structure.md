@@ -6,6 +6,8 @@
 
 2026-10-18 선택 생성: 추천 카드 → `POST previews` → `application.preview.selected_source/snapshot` → SQLite 큐/워커 preview 분기 → `preview.prepare` → `DeferredPipeline` → `ModelAdapter.acall(generate)` → Cloudflare/Gemini → receipt·generated.png → 공유 `product-preview.mjs`. 독립 웹은 `DirectStudio.submit_preview/launch`의 풀에서 같은 application을 실행한다. [선택 생성 계약](product-preview.md).
 
+2026-11-03: 질의·상품 임베딩은 로컬 open_clip ViT-B-32(512차원, `adapters/open_clip.py`)다. `ModelAdapter`가 모델 이름(`open_clip:` 접두어)으로 임베딩만 로컬 제공처로 보내고 해석은 Gemini에 남긴다. 질의 문자열은 Gemini 접두어 없이 조각(` | `)으로 넘기고, 어댑터가 한글 조각과 77토큰 초과분을 뒤에서부터 뺀다. [로컬 임베딩 모델](server-catalog.md#로컬-임베딩-모델-open_clip-vit-b-32)을 따른다.
+
 2026-10-18: 신규 기본은 [방 특징 추천](interior-ranking.md)의 v3다. 기존 해석 응답의 `room_profile` → `domain/interior.query_terms` → 질의 임베딩 → `ProductIndex.rank`의 코사인 유사도 + `domain/interior.compatibility` → 설명/점수 보존으로 확장했다. 특징은 인덱스 시작 시 캐시한다. 외부 API 추가 호출과 상품 벡터 재생성은 없다. 아래 v1/v2 설명은 당시 정책이며 MySQL 연결은 여전히 후속 작업이다.
 
 [역할별 라우팅](README.md) · [추천 서비스 설계](../design/12-direct-recommendation.md)

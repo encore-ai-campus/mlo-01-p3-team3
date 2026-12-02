@@ -7,7 +7,7 @@ import pytest
 from PIL import Image
 
 from interior_recommender.assets import read_json, write_json
-from interior_recommender.config import Settings
+from interior_recommender.config import GEMINI_EMBEDDING, Settings
 from interior_recommender.pipeline import Pipeline, create_run
 from interior_recommender.schemas import Box, normalized_vector
 
@@ -56,7 +56,7 @@ def run(tmp_path):
     write_json(templates, {"templates": [{"id": "chair-01", "version": 1,
                "category_code": "CHAIR", "image": "template.png", "review_status": "APPROVED",
                "active": True, "provenance": "test fixture"}]})
-    return create_run(request, templates, tmp_path / "outputs", Settings())
+    return create_run(request, templates, tmp_path / "outputs", Settings(**GEMINI_EMBEDDING))
 
 
 def test_complete_flow_requires_selection_and_reuses_calls(run):

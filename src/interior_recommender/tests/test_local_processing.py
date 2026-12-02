@@ -5,6 +5,7 @@ from collections import Counter
 import pytest
 from pydantic import ValidationError
 
+from interior_recommender.adapters.open_clip import fit_text
 from interior_recommender.assets import read_json, write_json
 from interior_recommender.local_processing import (LOCAL_PROCESSING_VERSION, assess_comparison,
                                      map_region, rank_candidates, search_query)
@@ -61,8 +62,38 @@ def test_local_verdict_does_not_promote_visual_uncertainty_or_mutate_evidence():
     assert not result["objects"][0]["eligible_for_selection"]
 
 
-def test_new_run_composes_query_locally_and_preserves_raw_provider_receipt(web):
+def test_local_embedding_template_query_is_segmented_without_gemini_prefix(web):
     client, service = web
+    prompts = []
+
+    class Observed(DemoAdapter):
+        def call(self, kind, prompt, images, schema=None):
+            response = super().call(kind, prompt, images, schema)
+            if kind == "plan":
+                assert "search_terms in English only" in prompt
+                value = json.loads(response["payload"]["text"])
+                value.update(color="검정", search_terms=["without armrests"])
+                response["payload"]["text"] = json.dumps(value)
+            if kind == "embed_text":
+                prompts.append(prompt)
+            return response
+
+    service.factory = Observed
+    run = submit(client).json()["run_id"]
+    owner = client.session["mvp_owner"]
+    assert wait(service, run, owner)["status"] == "NEEDS_TEMPLATE_SELECTION"
+    # Segments let the open_clip adapter drop only the Korean color; the plan keeps the space-joined text.
+    assert prompts == ["CHAIR | 검정 | without armrests"]
+    assert fit_text(prompts[0], lambda text: len(text.split()), 77)[0] == "CHAIR | without armrests"
+    assert read_json(service.directory(run, owner) / "plan.json")["search_text"] == "CHAIR 검정 without armrests"
+
+
+def test_new_run_composes_query_locally_and_preserves_raw_provider_receipt(web, monkeypatch):
+    client, service = web
+    # Gemini contract: the template query keeps the Gemini task prefix (local open_clip drops it).
+    for key, value in {"AI_EMBEDDING_MODEL": "gemini-embedding-2", "AI_EMBEDDING_DIMENSION": "768",
+                       "AI_EMBEDDING_PREPROCESSING": "exif-rgb-fit1024-png-l2-v1"}.items():
+        monkeypatch.setenv(key, value)
     calls = Counter()
 
     class Observed(DemoAdapter):

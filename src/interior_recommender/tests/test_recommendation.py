@@ -8,7 +8,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client, override_settings
 
 from interior_recommender.assets import checksum, read_json, write_json
-from interior_recommender.config import Settings
+from interior_recommender.config import GEMINI_EMBEDDING, Settings
 from interior_recommender.pipeline import contract_hash
 from interior_recommender.recommendation import (Condition, ProductIndex, RankingPolicy, RecommendationContext,
                                     parse_context, validate_context)
@@ -18,6 +18,8 @@ from interior_recommender.tests.test_danawa_references import saved_index
 from interior_recommender.web import views
 from interior_recommender.web.__main__ import configure
 from interior_recommender.web.direct import DirectDemoAdapter, DirectStudio
+
+DEFAULT = RankingPolicy()
 
 
 def product(tmp_path, name, **metadata):
@@ -36,11 +38,11 @@ def context(**kwargs):
 
 
 def test_initial_weights_change_actual_order_without_labels(tmp_path):
-    catalog = index([product(tmp_path, "similar", color="white"), product(tmp_path, "preferred", color="brown")], [[1, 0], [.9, .43589]])
+    catalog = index([product(tmp_path, "similar", color="white"), product(tmp_path, "preferred", color="brown")], [[1, 0], [.97, .2431049]])
     result = catalog.rank([1, 0], context(preferred_color="brown"))
     assert [p["product_id"] for p in result["items"]] == ["preferred", "similar"]
     assert result["weight_source"] == "MANUAL_INITIAL"
-    assert result["items"][0]["score"] == pytest.approx(.85 * .9 + .15)
+    assert result["items"][0]["score"] == pytest.approx(DEFAULT.similarity_weight * .97 + DEFAULT.color_weight)
     pure = catalog.rank([1, 0], context(preferred_color="brown"), RankingPolicy(similarity_weight=1, color_weight=0))
     assert pure["items"][0]["product_id"] == "similar"
     assert catalog.rank([1, 0], context())["items"][0]["score"] == pytest.approx(1)
@@ -85,7 +87,7 @@ def test_material_is_query_preference_and_never_excludes_or_unverifies(tmp_path,
 def test_missing_preference_does_not_gain_weight_and_unsupported_is_unverified(tmp_path):
     result = index([product(tmp_path, "unknown"), product(tmp_path, "match", color="brown")], [[1, 0], [1, 0]]).rank([1, 0], context(preferred_color="brown"))
     assert result["items"][0]["product_id"] == "match"
-    assert result["items"][1]["score"] == pytest.approx(.85)
+    assert result["items"][1]["score"] == pytest.approx(DEFAULT.similarity_weight)
     result = index([product(tmp_path, "x")], [[1, 0]]).rank([1, 0], context(unapplied_conditions=["반려동물 안전성 필수"]))
     assert not result["items"] and len(result["unverified_items"]) == 1
 
@@ -230,7 +232,7 @@ def test_direct_workflow_reuses_api_and_freezes_policy_without_catalog_copy(tmp_
         service.launch(run, owner, "prepare", retry=True)
         result = wait(service, run, owner)
         assert CountingAdapter.calls == ["direct_context", "embed_text"]
-        assert result["recommendations"]["policy"]["color_weight"] == .15
+        assert result["recommendations"]["policy"]["color_weight"] == DEFAULT.color_weight
         with pytest.raises(PermissionError):
             service.state(run, str(uuid4()))
         with pytest.raises(ValueError):
@@ -282,7 +284,7 @@ def test_style_choices_use_color_query_and_bonus_preserving_text_color(tmp_path,
         assert result["recommendations"]["color_preference"] == {
             "value":effective, "source":"context" if explicit_color else "style", "style_color":expected}
         for item in result["recommendations"]["items"]:
-            assert item["score_components"]["preferred_color"] == pytest.approx(.15 if item["metadata"]["color"] == effective else 0)
+            assert item["score_components"]["preferred_color"] == pytest.approx(DEFAULT.color_weight if item["metadata"]["color"] == effective else 0)
             assert item["condition_status"] == "MATCH"
     finally:
         service.pool.shutdown(wait=True)
@@ -413,7 +415,7 @@ def test_saved_danawa_export_reuses_vectors_and_keeps_unmapped_unknown(saved_ind
     target = tmp_path / "catalog-v1"
     path = export_catalog(saved_index, metadata, target)
     catalog = ProductIndex.load(path)
-    catalog.validate_settings(Settings())
+    catalog.validate_settings(Settings(**GEMINI_EMBEDDING))
     result = catalog.rank(source.vectors[chosen], context())
     assert [p["product_id"] for p in result["items"]] == ["verified-chair"]
     assert len(result["unverified_items"]) == 6
