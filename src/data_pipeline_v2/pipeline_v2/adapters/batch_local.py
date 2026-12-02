@@ -46,6 +46,46 @@ def withdrawal(product, retracted):
         outcome='SOURCE_RETRACTED', policy_version=VERSION)
 
 
+def bronze_classify(item, event):
+    # Pure CPU per new event (payload hash and raw contract); may run in a worker process.
+    if item is None or digest(item) != event['payload_hash']:
+        raise Invalid('IMMUTABLE_SOURCE_UNAVAILABLE')
+    return classify(item, event)
+
+
+def silver_parse(item, payload_hash, policy):
+    if item is None or digest(item) != payload_hash:
+        raise Invalid('IMMUTABLE_SOURCE_UNAVAILABLE')
+    return parse_observation(item, policy)
+
+
+def gold_row(key, product, payload):
+    if payload['withdrawn']:
+        result = withdrawal(product, payload['retracted'])
+    else:
+        result = dict(gold(product,payload['history'],payload['policy']),withdrawn=False,
+            retracted_raw_document_ids=payload['retracted'])
+    return row(digest(dict(job=key,product=product)),product,result)
+
+
+def _captured(fn, tasks):
+    """Run one chunk in order. A failure is returned as data and ends the chunk, so the caller
+    raises it exactly where the sequential loop would have."""
+    done = []
+    for task in tasks:
+        try:
+            done.append((True, fn(*task)))
+        except Exception as exc:
+            done.append((False, (type(exc), exc.args, dict(exc.__dict__))))
+            break
+    return done
+
+
+def _warm(_):
+    import time
+    time.sleep(0.2)
+
+
 def pinned_inputs(store, key):
     """Fix, before any output exists, the earlier-batch history and retractions a job reads.
 
@@ -70,11 +110,50 @@ def product_retractions(pin, products):
 
 
 class LocalBatchProcessor:
-    def __init__(self, store, broker, lake, timing, limits, policy, retention=None):
+    def __init__(self, store, broker, lake, timing, limits, policy, retention=None, workers=1):
         self.store, self.broker, self.lake, self.timing = store, broker, lake, timing
         self.limits, self.policy = limits, policy
         self.retention = retention or Retention()
         self.metrics = dict(source_reads=0,normalized=0,reused=0)
+        if type(workers) is not int or workers < 1:
+            raise Invalid('PYTHON_WORKERS_INVALID')
+        # workers=1 runs everything in this process, exactly as before. More workers only take the
+        # pure per-event/per-product CPU (classify, parse, Gold); every store, lake, ledger and
+        # timing write stays here, in input order, so outputs are byte-identical.
+        self.workers, self._pool = workers, None
+
+    def start_pool(self):
+        """Start the worker processes now (otherwise on first use); they live until close()."""
+        if self.workers > 1 and self._pool is None:
+            from concurrent.futures import ProcessPoolExecutor
+            from multiprocessing import get_context
+            # spawn: no fork of a process that may hold client threads (Kafka, Mongo).
+            self._pool = ProcessPoolExecutor(self.workers, mp_context=get_context('spawn'))
+            list(self._pool.map(_warm, range(self.workers)))
+        return self._pool
+
+    def _ordered(self, fn, tasks):
+        """fn(*task) for each task, lazily and in order; with workers, chunks run in parallel."""
+        if self.workers == 1 or len(tasks) < 2:
+            return (fn(*task) for task in tasks)
+        size = max(1, -(-len(tasks) // (self.workers * 4)))
+        chunks = [tasks[i:i+size] for i in range(0, len(tasks), size)]
+        results = self.start_pool().map(_captured, [fn]*len(chunks), chunks)
+
+        def values():
+            try:
+                for chunk in results:
+                    for ok, value in chunk:
+                        if not ok:
+                            kind, args, state = value
+                            exc = kind.__new__(kind)
+                            exc.args = args
+                            exc.__dict__.update(state)
+                            raise exc
+                        yield value
+            finally:
+                results.close()   # cancels chunks not started yet
+        return values()
 
     def _stage(self, job, name, produce, parent=None):
         saved = self.store.get('stage', [job['job_id'], name])
@@ -125,6 +204,9 @@ class LocalBatchProcessor:
         with self.timing.measure('bronze.source_read', batch, counts={'items':len(fresh)}):
             items = self.store.get_many('source', fresh) if fresh else {}
             self.metrics['source_reads'] += len(fresh)
+        # Same events, same order as the loop below consumes them.
+        classified = self._ordered(bronze_classify, [(items.get(e['source_ref']), e) for e in received.values()
+            if e['event_type'] != REJECTED and not confirmed_indices.get(e['event_id'])])
         for event in received.values():
             eid = event['event_id']
             if event['event_type'] == REJECTED:
@@ -147,9 +229,7 @@ class LocalBatchProcessor:
                 continue
             with self.timing.measure('bronze.classify', batch):
                 item = items.get(event['source_ref'])
-                if item is None or digest(item) != event['payload_hash']:
-                    raise Invalid('IMMUTABLE_SOURCE_UNAVAILABLE')
-                disposition, reason = classify(item, event)
+                disposition, reason = next(classified)
             tally[disposition] += 1
             safe_event = {k:v for k,v in event.items() if k != 'crawl_batch_id'}
             if disposition == 'ACCEPTED':
@@ -217,6 +297,15 @@ class LocalBatchProcessor:
             with self.timing.measure('silver.source_read', batch, counts={'items':len(missing)}):
                 items = self.store.get_many('source', missing) if missing else {}
                 self.metrics['source_reads'] += len(missing)
+            # Each identity is parsed once, by its first plan entry; later entries reuse it below.
+            pending, queued = [], set()
+            for product, index, identity, policy, normal_policy in plan:
+                if not cached.get(identity) and identity not in queued:
+                    queued.add(identity)
+                    pending.append((identity, (items.get(index['event']['source_ref']),
+                        index['event']['payload_hash'], policy)))
+            with self.timing.measure('silver.parse_and_validate', batch, counts={'items':len(pending)}):
+                parsed = dict(zip([p[0] for p in pending], self._ordered(silver_parse, [p[1] for p in pending])))
             produced = []
             for product, index, identity, policy, normal_policy in plan:
                 event = index['event']
@@ -224,12 +313,7 @@ class LocalBatchProcessor:
                 if result:
                     self.metrics['reused'] += 1
                 else:
-                    item = items.get(event['source_ref'])
-                    if item is None or digest(item) != event['payload_hash']:
-                        raise Invalid('IMMUTABLE_SOURCE_UNAVAILABLE')
-                    with self.timing.measure('silver.parse_and_validate', batch):
-                        result = parse_observation(item, policy)
-                    cached[identity] = result
+                    result = cached[identity] = parsed[identity]
                     produced.append((identity, result))
                     self.metrics['normalized'] += 1
                 if result['quality'] == 'VALID':
@@ -273,16 +357,9 @@ class LocalBatchProcessor:
 
         def gold_stage():
             groups = self.lake.read_keys('batch_silver',s['keys'])
-            values = []
             with self.timing.measure('gold.compute_current',batch):
-                for value in groups.values():
-                    product, payload = value['product_key'], value['payload']
-                    if payload['withdrawn']:
-                        result = withdrawal(product, payload['retracted'])
-                    else:
-                        result = dict(gold(product,payload['history'],payload['policy']),withdrawn=False,
-                            retracted_raw_document_ids=payload['retracted'])
-                    values.append(row(digest(dict(job=key,product=product)),product,result))
+                values = list(self._ordered(gold_row, [(key, value['product_key'], value['payload'])
+                    for value in groups.values()]))
             proofs = []
             if values:
                 with self.timing.measure('gold.table_commit',batch,counts={'products':len(values)}):
@@ -331,4 +408,9 @@ class LocalBatchProcessor:
                    for table in sorted(set(METADATA_TABLES.values())))
 
     def close(self):
-        self.lake.close()
+        pool, self._pool = self._pool, None
+        try:
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
+        finally:
+            self.lake.close()

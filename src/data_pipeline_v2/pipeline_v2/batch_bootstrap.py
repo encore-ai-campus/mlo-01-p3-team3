@@ -112,7 +112,7 @@ def runtime(config, *, batch='runtime', writable=False, phase='all'):
                     broker = FileBroker(config['broker_root'])
                     publisher = FilePublisher(config['publication_root'])
                     processor = LocalBatchProcessor(store,broker,FileLake(config['lake_root']),timing,limits,
-                        config.get('policy',{}),retention)
+                        config.get('policy',{}),retention,config.get('python_workers',1))
                 elif config['mode'] == 'server-python':
                     from .adapters.kafka_batch import KafkaRangeReader
                     settings = config['store']
@@ -124,7 +124,7 @@ def runtime(config, *, batch='runtime', writable=False, phase='all'):
                     # The phase file locks are the writer fence: one process per phase on this host.
                     publisher = MySQLPublisher(config['mysql'],fence=lambda:None,timing=timing)
                     processor = LocalBatchProcessor(store,broker,FileLake(config['lake_root']),timing,limits,
-                        config.get('policy',{}),retention)
+                        config.get('policy',{}),retention,config.get('python_workers',1))
                 else:
                     from .adapters.spark_runtime import ServerLake
                     from .adapters.spark_batch import SparkBatchProcessor
