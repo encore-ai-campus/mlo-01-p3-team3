@@ -335,7 +335,7 @@ class MySQLPublisher:
             field_status_json=canonical(statuses),
             field_lineage_json=canonical(stored_lineage),source_refs_json=canonical(source_refs),
             first_collected_at=min(filter(None,[sql_time(group['first_collected_at']),baseline['first_collected_at'] if baseline else None])),
-            catalog_ready=True,recommendation_ready=False,comparison_link_ready=bool(values.get('comparison_url',(old or {}).get('comparison_url'))),purchase_link_ready=False,
+            catalog_ready=True,recommendation_ready=bool((old or {}).get('recommendation_ready')),comparison_link_ready=bool(values.get('comparison_url',(old or {}).get('comparison_url'))),purchase_link_ready=False,
             quality_reason_codes=canonical(group['quality_reason_codes']),publication_status='DIRECT_PUBLISHED',
             publication_reason_codes='[]',embedding_json=(old or {}).get('embedding_json','null'),gold_snapshot_ref_json=reference,
             representative_image_id=(old or {}).get('representative_image_id'),updated_at=at)
@@ -368,7 +368,11 @@ class MySQLPublisher:
           # Earlier crawls' rows of these slots are superseded; a slot Gold could not decide keeps its rows.
           if not created and current and hasattr(db,'retire_images'):db.retire_images(product['id'],current,at)
         if len(images)>1:raise Invalid('REPRESENTATIVE_IMAGE_CONFLICT')
-        if images:db.update('products',dict(id=product['id']),dict(representative_image_id=images[0]))
+        if images:
+            changed=dict(representative_image_id=images[0])
+            # Readiness was given to the old representative image; a new one has no approval or embedding yet.
+            if values['recommendation_ready'] and images[0]!=(old or {}).get('representative_image_id'):changed['recommendation_ready']=False
+            db.update('products',dict(id=product['id']),changed)
         if retracted:
             self._deactivate_images(db,product,retracted,at,keep=images)
         with self._stage('mysql.offer_rows',getattr(self,'_active_scope','sql-projection'),key):
@@ -407,7 +411,7 @@ class MySQLPublisher:
         if current and current['representative_image_id'] and current['representative_image_id'] not in keep:
             image=db.get('product_images',dict(id=current['representative_image_id']))
             if image and image['raw_document_id'] in retracted:
-                db.update('products',dict(id=product['id']),dict(representative_image_id=None))
+                db.update('products',dict(id=product['id']),dict(representative_image_id=None,recommendation_ready=False))
 
     def _withdraw(self, db, group, key, at, old):
         """No valid evidence remains after explicit retraction: hide the product, keep its history."""

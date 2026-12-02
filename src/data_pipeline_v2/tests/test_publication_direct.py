@@ -158,6 +158,65 @@ class DirectSQLTests(unittest.TestCase):
         self.assertEqual(json.loads(saved['field_lineage_json'])['comparison_url'],json.loads(before['field_lineage_json'])['comparison_url'])
         self.assertEqual(json.loads(saved['field_status_json'])['manufacturer'],'CONFIRMED')
 
+    def operator_writes(self, db):
+        """What the image usage policy and recommendation readiness jobs write after publication."""
+        approved=json.dumps(dict(scopes=['RECOMMENDATION','EMBEDDING'],decision='APPROVED',review_mode='BULK_POLICY',
+            evidence_ref='docs/design/14-product-image-usage.md@x#결정'))
+        for asset in db.rows['assets']:asset['usage_policy_json']=approved
+        for image in db.rows['product_images']:
+            image.update(usage_review_json=approved,gold_recommendation_approved=True,gold_review_snapshot_hash='h'*64)
+        for product in db.rows['products']:product['recommendation_ready']=True
+
+    def test_fields_other_jobs_own_are_left_out_of_the_readback_proof(self):
+        from pipeline_v2.adapters.sql_audit import verify_service, HASH_VERSION
+        engine,db=self.sql_engine();self.assertEqual(self.finish(engine)['status'],'COMPLETED')
+        records=json.loads(db.rows['pipeline_publications'][0]['gold_versions_json'])['service_rows']
+        self.assertEqual({r['hash_version'] for r in records},{HASH_VERSION})
+        self.operator_writes(db)
+        verify_service(db,records)
+        engine.status('initial')
+        # Every field publication owns is still checked, also on the rows those jobs write.
+        for table,field,value in (('product_images','active',False),('assets','checksum','changed'),
+                                  ('products','catalog_ready',False),('product_images','updated_at','2026-11-04')):
+            saved=db.rows[table][0][field];db.rows[table][0][field]=value
+            with self.subTest(field=field),self.assertRaisesRegex(Invalid,'READBACK_CHANGED'):verify_service(db,records)
+            db.rows[table][0][field]=saved
+
+    def test_a_proof_before_the_split_still_verifies_after_the_owning_jobs_wrote(self):
+        from pipeline_v2.adapters.sql_audit import verify_service, normalized
+        from pipeline_v2.domain.contracts import digest
+        engine,db=self.sql_engine();self.assertEqual(self.finish(engine)['status'],'COMPLETED')
+        records=json.loads(db.rows['pipeline_publications'][0]['gold_versions_json'])['service_rows']
+        # A proof written before hash_version 2 hashed each whole row as publication left it.
+        earlier=[dict(table=r['table'],identity=r['identity'],hash=digest(normalized(db.get(r['table'],r['identity'],locking=False))))
+                 for r in records]
+        verify_service(db,earlier)
+        self.operator_writes(db)
+        verify_service(db,earlier)
+        db.rows['products'][0]['manufacturer']='changed'
+        with self.assertRaisesRegex(Invalid,'READBACK_CHANGED'):verify_service(db,earlier)
+
+    def test_a_republish_keeps_the_recommendation_readiness_another_job_set(self):
+        engine,db=self.sql_engine();self.finish(engine)
+        key=engine._index(engine.state.scope('initial'),0)[0]
+        group=engine.processor.materialize(engine.state.receipt(key,'gold'))
+        before=db.rows['products'][0];before['recommendation_ready']=True
+        with db.transaction():engine.publisher._product(db,group,'b'*64,before['updated_at'],copy.deepcopy(before))
+        self.assertIs(db.rows['products'][0]['recommendation_ready'],True)
+        before['recommendation_ready']=False
+        with db.transaction():engine.publisher._product(db,group,'c'*64,before['updated_at'],copy.deepcopy(before))
+        self.assertIs(db.rows['products'][0]['recommendation_ready'],False)
+
+    def test_a_republish_with_another_representative_image_drops_the_readiness(self):
+        engine,db=self.sql_engine();self.finish(engine)
+        key=engine._index(engine.state.scope('initial'),0)[0]
+        group=engine.processor.materialize(engine.state.receipt(key,'gold'))
+        before=db.rows['products'][0];before['recommendation_ready']=True
+        self.assertIsNotNone(before['representative_image_id'])
+        old=dict(copy.deepcopy(before),representative_image_id=-1)  # readiness was given to another image
+        with db.transaction():engine.publisher._product(db,group,'b'*64,before['updated_at'],old)
+        self.assertIs(db.rows['products'][0]['recommendation_ready'],False)
+
 
 
 class DirectMySQLIdentityTests(unittest.TestCase):
