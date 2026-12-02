@@ -287,7 +287,7 @@ Kafka·Spark를 주 처리 경로로 유지한 채 구조를 처음부터 다시
 
 - **앱:** [원본 서비스](src/demo_sketchon/README.md) · [시연 MVP](src/local_demo/README.md) · [분리·검증 기록](docs/interior-recommender/local-demo.md) · [시연 실행기](scripts/Start-LocalDemo.ps1)
 - **추천:** [워커·복구·실행 계약](docs/interior-recommender/execution.md) · [서버 카탈로그](docs/interior-recommender/server-catalog.md)
-- **파이프라인(v2):** [실행 안내](src/data_pipeline_v2/README.md) · [책임별 구조](src/data_pipeline_v2/docs/architecture.md) · [서버 이전](src/data_pipeline_v2/docs/server-migration.md) · [성능 개선 이력](src/data_pipeline_v2/docs/performance-history.md) · [원천 적재 계측과 개선](src/data_pipeline_v2/docs/ingest-measurement-20261103.md)
+- **파이프라인(v2):** [재설계 결정](docs/design/15-pipeline-redesign-decision.md) · [재설계 전체 설계안](docs/design/16-pipeline-redesign-plan.md) · [실행 안내](src/data_pipeline_v2/README.md) · [책임별 구조](src/data_pipeline_v2/docs/architecture.md) · [서버 이전](src/data_pipeline_v2/docs/server-migration.md) · [성능 개선 이력](src/data_pipeline_v2/docs/performance-history.md) · [원천 적재 계측과 개선](src/data_pipeline_v2/docs/ingest-measurement-20261103.md)
 - **파이프라인(v1):** [실행 안내](src/data_pipeline/README.md) · [실서버 검증 기록](src/data_pipeline/docs/service_validation_20261018.md) · [책임별 코드·문서 라우팅](src/data_pipeline/docs/code-routing.md)
 - **수집기:** [실행·운영 안내](src/commerce_crawler/README.md)
 - **추천 카탈로그·로컬 임베딩:** [서버 카탈로그와 모델 비교](docs/interior-recommender/server-catalog.md) · [이미지 이용 승인 결정](docs/design/14-product-image-usage.md)
