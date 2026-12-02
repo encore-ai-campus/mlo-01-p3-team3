@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1460" height="1050" viewBox="0 0 1460 1050" role="img" aria-labelledby="title desc">
+  <title id="title">활성화 없는 상품 파이프라인 재설계와 최신 계측</title>
+  <desc id="desc">NiFi 주기 크롤 완료 후 durable Outbox와 Kafka로 변경 이벤트를 보관·재전달하고, manifest가 고정한 partition offset 범위를 Spark batch가 병렬 처리한다. Bronze 정상 입력과 제한 격리, Silver 정제·관계 검사, Gold 계산, MySQL 게시, 비동기 상세 감사를 포함하며 상시 streaming query는 두지 않는다.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="9" markerHeight="9" refX="8" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8" fill="none" stroke="#486380" stroke-width="1.6"/></marker>
+    <marker id="auditArrow" markerWidth="9" markerHeight="9" refX="8" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8" fill="none" stroke="#8870aa" stroke-width="1.6"/></marker>
+    <style>
+      text {font-family:'Malgun Gothic','Noto Sans KR','Segoe UI',sans-serif;fill:#172c43}
+      .title {font-size:29px;font-weight:700}
+      .subtitle {font-size:16px;fill:#52647a}
+      .section {font-size:21px;font-weight:700}
+      .heading {font-size:19px;font-weight:700}
+      .body {font-size:16px}
+      .small {font-size:14px;fill:#52647a}
+      .number {font-size:30px;font-weight:700}
+      .flow {stroke:#486380;stroke-width:2;fill:none;marker-end:url(#arrow)}
+      .audit {stroke:#8870aa;stroke-width:1.7;stroke-dasharray:6 5;fill:none;marker-end:url(#auditArrow)}
+    </style>
+  </defs>
+  <rect width="1460" height="1050" fill="#f5f8fc"/>
+  <text x="40" y="54" class="title">상품 파이프라인 재설계 · 활성화 단계 삭제</text>
+  <text x="40" y="85" class="subtitle">Kafka를 크롤과 Spark 사이의 durable buffer로 유지하고, 완료 batch의 고정 offset 범위를 Spark가 병렬 처리한다.</text>
+
+  <rect x="40" y="112" width="450" height="108" rx="12" fill="#fff" stroke="#d6dfeb"/>
+  <text x="60" y="142" class="small">epoch 34 · 100상품 / 100관측 · 단계 시간 합계</text>
+  <text x="60" y="184" class="number">27분 24.822초</text>
+  <rect x="510" y="112" width="450" height="108" rx="12" fill="#fff" stroke="#d6dfeb"/>
+  <text x="530" y="142" class="small">최초 Silver 정규화 + Gold 순수 계산</text>
+  <text x="530" y="184" class="number">1.673초</text>
+  <text x="710" y="184" class="small">현재 지연의 주원인 아님</text>
+  <rect x="980" y="112" width="440" height="108" rx="12" fill="#fff4ef" stroke="#e6bfae"/>
+  <text x="1000" y="142" class="small">기존 후행 활성화 전체 · 재설계에서 삭제</text>
+  <text x="1000" y="184" class="number">8분 51.524초</text>
+
+  <text x="40" y="272" class="section">제안 흐름 · 관리자 승인과 후행 재평가 의존성 제거</text>
+  <text x="40" y="301" class="small">NiFi가 크롤·Kafka 발행 완료 manifest를 확인한 뒤 고정 offset 범위로 Spark batch를 실행한다. 상시 streaming query는 두지 않는다.</text>
+
+  <rect x="40" y="330" width="180" height="122" rx="12" fill="#e8effc" stroke="#9bb4dc"/>
+  <text x="62" y="364" class="heading">Kafka</text>
+  <text x="62" y="394" class="body">상품 키별 이벤트</text>
+  <text x="62" y="421" class="body">버퍼·재전달</text>
+  <text x="62" y="444" class="small">batch offset manifest</text>
+
+  <rect x="274" y="330" width="180" height="122" rx="12" fill="#e8effc" stroke="#9bb4dc"/>
+  <text x="296" y="364" class="heading">Bronze 판정</text>
+  <text x="296" y="394" class="body">허용 범위·구조 검사</text>
+  <text x="296" y="421" class="body">정상/격리 분기</text>
+
+  <rect x="508" y="330" width="180" height="122" rx="12" fill="#e2f3ed" stroke="#8dbdab"/>
+  <text x="530" y="364" class="heading">Silver</text>
+  <text x="530" y="394" class="body">Executor 분산 정제</text>
+  <text x="530" y="421" class="body">분류·관계 검사</text>
+
+  <rect x="742" y="330" width="180" height="122" rx="12" fill="#e2f3ed" stroke="#8dbdab"/>
+  <text x="764" y="364" class="heading">Gold</text>
+  <text x="764" y="394" class="body">변경 상품 계산</text>
+  <text x="764" y="421" class="body">완료 버전 확정</text>
+
+  <rect x="976" y="330" width="180" height="122" rx="12" fill="#e8effc" stroke="#9bb4dc"/>
+  <text x="998" y="364" class="heading">MySQL</text>
+  <text x="998" y="394" class="body">최초 일괄 게시</text>
+  <text x="998" y="421" class="body">짧은 원자적 반영</text>
+
+  <rect x="1210" y="330" width="210" height="122" rx="12" fill="#fff" stroke="#a8b6c6"/>
+  <text x="1232" y="364" class="heading">서비스 카탈로그</text>
+  <text x="1232" y="394" class="body">상품 게시 완료</text>
+  <text x="1232" y="421" class="body">벡터·인덱스는 별도</text>
+
+  <path d="M220 391 H268" class="flow"/>
+  <path d="M454 391 H502" class="flow"/>
+  <path d="M688 391 H736" class="flow"/>
+  <path d="M922 391 H970" class="flow"/>
+  <path d="M1156 391 H1204" class="flow"/>
+
+  <rect x="40" y="491" width="414" height="85" rx="10" fill="#fff4df" stroke="#d8bd82"/>
+  <text x="60" y="522" class="heading">Bronze 입력 처분</text>
+  <text x="60" y="550" class="body">정상 Bronze · 허용 불량 격리 · raw 미저장</text>
+  <path d="M364 452 V485" class="flow"/>
+  <rect x="508" y="491" width="648" height="85" rx="10" fill="#f0eaf9" stroke="#bda9d5"/>
+  <text x="530" y="522" class="heading">상세 일관성 감사 · 별도 비동기 실행</text>
+  <text x="530" y="550" class="body">파일·다단계 전체 재대조 / 불일치한 상품만 복구</text>
+  <path d="M832 452 V485" class="audit"/>
+  <path d="M1066 452 V485" class="audit"/>
+  <text x="1210" y="520" class="small">Kafka 저장 금지 raw는</text>
+  <text x="1210" y="545" class="small">producer에서 제외</text>
+
+  <text x="40" y="628" class="section">계측이 가리키는 우선순위 · 순수 계산 병렬화만으로 해결되지 않는다</text>
+
+  <rect x="40" y="651" width="450" height="258" rx="12" fill="#fff" stroke="#d6dfeb"/>
+  <text x="60" y="687" class="heading">P0 · 읽기·쓰기 경로 축소</text>
+  <text x="60" y="725" class="body">Bronze 청크별 append 30회</text>
+  <text x="60" y="755" class="body">staging 292.708초 / append 195.145초</text>
+  <text x="60" y="785" class="body">Silver 원천 페이지 읽기 124.590초</text>
+  <text x="60" y="830" class="small">청크와 commit 단위를 분리하고</text>
+  <text x="60" y="855" class="small">Driver 회수·임시 전송·중복 scan을 줄인다.</text>
+  <text x="60" y="885" class="small">위 타이머는 중첩되므로 합산하지 않는다.</text>
+
+  <rect x="510" y="651" width="450" height="258" rx="12" fill="#fff" stroke="#d6dfeb"/>
+  <text x="530" y="687" class="heading">P0 · 반복 증명과 재처리 제거</text>
+  <text x="530" y="725" class="body">proof 읽기: Silver 83.251초</text>
+  <text x="530" y="755" class="body">Gold 83.639초 / 후행 138.071초</text>
+  <text x="530" y="785" class="body">후행 Silver·Gold 전체 435.297초</text>
+  <text x="530" y="830" class="small">완료 manifest와 고정 commit을 전달한다.</text>
+  <text x="530" y="855" class="small">검사를 최초 정제·게시 경계에 붙인다.</text>
+  <text x="530" y="885" class="small">같은 데이터로 Silver·Gold를 다시 돌리지 않는다.</text>
+
+  <rect x="980" y="651" width="440" height="258" rx="12" fill="#fff" stroke="#d6dfeb"/>
+  <text x="1000" y="687" class="heading">P1 · 소유권 확인과 처리량</text>
+  <text x="1000" y="725" class="body">lease 확인 452회</text>
+  <text x="1000" y="755" class="body">Mongo 갱신 2,260회</text>
+  <text x="1000" y="785" class="body">진행 위치와 단계별 backlog 분리</text>
+  <text x="1000" y="830" class="small">원격 왕복과 heartbeat 경합을 검토한다.</text>
+  <text x="1000" y="855" class="small">소유권·복구 조건을 유지하며 호출을 줄인다.</text>
+  <text x="1000" y="885" class="small">무제한 병렬화 대신 자원 한도를 적용한다.</text>
+
+  <text x="40" y="953" class="small">근거: detailed_metrics_single100_20261022.json · 실행 7f8ff2f · 결과 커밋 3540b3c · 서로 다른 배치 간 차이를 개선률로 단정하지 않음</text>
+  <text x="40" y="981" class="small">분류·관계 검사는 Silver, 상품 의미 계산은 Gold, 동시 갱신·원자성 검사는 MySQL. offset backlog와 미게시 age를 함께 본다.</text>
+  <text x="40" y="1009" class="small">이 그림은 설계 검토안이다. 상세 계약·보존·복구·전환 기준은 파이프라인_전체_설계안.md 참조.</text>
+</svg>
