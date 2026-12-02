@@ -1,6 +1,6 @@
 # 상품 변경분 처리와 서버 적용 기준
 
-2026-10-22 로컬 구현이다. 서버 배포·실제 Spark/DB 종단 검증·처리 시간 단축은 아직 확인하지 않았다. 현재 운영 사실은 [실서버 검증](service_validation_20261018.md)을 따른다. 상위 [파이프라인 설계](../../../docs/design/02-data-pipeline.md)와 [게시 계약](../../../docs/design/13-gold-mysql-publication.md)을 우선한다.
+2026-10-22 `710c54a` 서버 배포 후 회귀 630개와 실제 신규 상품 100건의 Spark→MySQL 게시·활성화·정지까지 검증했다. 직전 배치 대비 단계 합계는 약 7.49% 줄었으나 서로 다른 입력의 단일 배치 비교다. 변경 큐 반복 운전·만료·무변경 재사용의 실서버 인수는 아직 남아 있다. [실제 측정 근거](verification/incremental_single100_20261022.json), 현재 운영 사실은 [실서버 검증](service_validation_20261018.md)을 따른다. 상위 [파이프라인 설계](../../../docs/design/02-data-pipeline.md)와 [게시 계약](../../../docs/design/13-gold-mysql-publication.md)을 우선한다.
 
 ## 처리 정책과 계층
 
