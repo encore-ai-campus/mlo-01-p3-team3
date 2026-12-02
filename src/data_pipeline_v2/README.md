@@ -13,6 +13,7 @@
 | 검증 범위와 성능 근거 | [검증 기록](docs/validation.md) | `tests/` |
 | 서버 계측 결과·병목·개선 계획 | [서버 계측 기록](docs/server-measurement-20261023.md) | `docs/verification/server_batch_20261023.json` |
 | 성능 개선 내용·효과·반영 순서 | [성능 개선 이력](docs/performance-history.md) | [10/25~26 계측 기록](docs/server-measurement-20261025.md) |
+| 원천 적재(`ingest`) 속도·게시 겹치기·스냅샷 하드링크 | [원천 적재 계측과 개선](docs/ingest-measurement-20261103.md) | [`legacy/README.md`](pipeline_v2/legacy/README.md) |
 
 ## 실행 구조
 
