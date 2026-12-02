@@ -8,11 +8,9 @@ from uuid import uuid4
 from ..contracts import canonical, digest, utc
 from ..errors import Conflict, PipelineError
 from ..files import parse
+from .values import sql_time
 from .schema import TABLES, PRIMARY, UNIQUE, FKS, CONTRACT_HASH, validate_schema
 
-
-def sql_time(value):
-    return datetime.fromisoformat(utc(value).replace('Z','+00:00')).replace(tzinfo=None) if value else None
 
 
 class MySQL:
@@ -95,6 +93,16 @@ class MySQL:
         self.execute('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
         try:yield self
         finally:self.connection.rollback()
+
+    @contextmanager
+    def review_lock(self):
+        # A stable lock closes the append-only ledger's absent-row race without
+        # inventing a cross-database transaction or runtime DDL.
+        key='pipeline-review-'+self.target[:48]
+        if self.one('SELECT GET_LOCK(%s,0) AS acquired',(key,))['acquired']!=1:
+            raise PipelineError('REVIEW_OWNER_BUSY')
+        try:yield self
+        finally:self.one('SELECT RELEASE_LOCK(%s) AS released',(key,))
 
     @contextmanager
     def transaction(self):
