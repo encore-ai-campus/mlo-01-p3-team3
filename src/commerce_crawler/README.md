@@ -87,9 +87,9 @@ python run_collector.py --categories config/my_categories.json --workers 3 --dow
 
 | 경로 | 용도 |
 |---|---|
-| `product_raw/`, `products/` | 처리 후 갱신되는 상품별 원본·정규화 JSON |
+| `product_raw/`, `products/` | 저장 형식 `jsonl-v1`(이전 실행)에만 있는 상품별 원본·정규화 JSON. `jsonl-v2`부터 만들지 않는다. 상품 확인은 jsonl이나 `--export-from` |
 | `details/<product_id>/<수집 시각>.json.gz` | 상세 응답 HTML 전체(gzip, 로컬 재추출 근거). 응답마다 파일 하나. `product_raw` payload에는 넣지 않으며 적재 대상이 아님 |
-| `run_config.json`, `checkpoint_events.jsonl`, `checkpoint_state.json` | 설정·복구용 이력·진행 요약 |
+| `run_config.json`, `checkpoint_events.jsonl`, `checkpoint_state.json` | 설정(저장 형식 `storage`)·복구용 이력·진행 요약. 이력은 적재·사진 정리 뒤 prune이 지운다 |
 | `product_raw.jsonl`, `products.jsonl`, `run_report.json` | 종료·Ctrl+C·내보내기 시점의 통합 결과 |
 | `media/products_with_local_images.jsonl` | **상품·이미지 연결 manifest**. 별도 `manifest.jsonl` 파일은 만들지 않음 |
 | `media/image_downloads.jsonl`, `media/download_report.json` | URL별 다운로드 이력·결과 집계 |
@@ -153,7 +153,9 @@ python -m product_collector.abandon --output <수집기 --output 경로> [--run 
 
 `--prune-abandoned`를 주면 `abandoned`·`partial` 실행 중 가장 최근 완료·적재 실행보다 먼저 갱신된 것도 지운다(활성·잠금·참조 확인은 같다). 기본은 끔이다. 적재 인계 계약(`pipeline_loaded.json`)이 정해지기 전까지 옵션 없이 돌리면 지금처럼 완료·적재 실행만 대상이다.
 
-남기는 최근 적재 실행도 사진 바이트는 지운다. 적재 때 사진이 Object Storage에 올라가 있기 때문이다. 지우는 것은 `media/images/`와 `media/categories/`(같은 바이트의 하드링크)뿐이고, 체크포인트·jsonl·상품별 파일·`details/`·`media/`의 manifest·보고서·이력은 남긴다. 지우기 전에 `media/images_pruned.json`(지운 시각, 폴더, 파일 수, 바이트)을 남기므로 중간에 멈춘 삭제는 다음 `--apply`가 마저 지운다. 이 표시가 있으면 `verify_assets`는 manifest와 상품 연결만 검사하고 파일은 검사하지 않으며(`images_pruned: true`), 그 실행은 `--resume-from`으로 재개하거나 이미지 단계를 다시 돌릴 수 없다(종료 코드 3). 잠금·활성 실행·참조 조건은 실행 삭제와 같고, 보고서의 `images_pruned`(실행, 폴더, 파일 수, 바이트)·`images_prunable`(미리보기)·`images_kept`(사유)에 남는다. 공용 이력(`_image_index`)은 로컬 경로를 갖지 않으므로 다음 실행은 저장소 확인 또는 재다운로드로 처리한다.
+남기는 최근 적재 실행도 사진 바이트는 지운다. 적재 때 사진이 Object Storage에 올라가 있기 때문이다. 지우는 것은 `media/images/`와 `media/categories/`(같은 바이트의 하드링크)뿐이고, jsonl·`details/`·`media/`의 manifest·보고서·이력은 남긴다(체크포인트 이력은 아래 단계에서 지운다). 지우기 전에 `media/images_pruned.json`(지운 시각, 폴더, 파일 수, 바이트)을 남기므로 중간에 멈춘 삭제는 다음 `--apply`가 마저 지운다. 이 표시가 있으면 `verify_assets`는 manifest와 상품 연결만 검사하고 파일은 검사하지 않으며(`images_pruned: true`), 그 실행은 `--resume-from`으로 재개하거나 이미지 단계를 다시 돌릴 수 없다(종료 코드 3). 잠금·활성 실행·참조 조건은 실행 삭제와 같고, 보고서의 `images_pruned`(실행, 폴더, 파일 수, 바이트)·`images_prunable`(미리보기)·`images_kept`(사유)에 남는다. 공용 이력(`_image_index`)은 로컬 경로를 갖지 않으므로 다음 실행은 저장소 확인 또는 재다운로드로 처리한다.
+
+사진 바이트를 지운(`media/images_pruned.json`) 최근 적재 실행은 이어서 체크포인트 이력(`checkpoint_events.jsonl`)과, 이전 형식(`jsonl-v1`) 실행이면 상품별 파일(`product_raw/`, `products/`)도 지운다. 실행 폴더의 `product_raw.jsonl`·`products.jsonl`·`run_report.json`이 이미 이력을 내보낸 결과이고, 재개·사진 재시도는 사진 정리 표시로 이미 막혀 있기 때문이다. 상세 재사용·`--reprocess-from`·prune 판정은 이력을 읽지 않는다. 조건(완료, 적재 확인, 입력 해시 일치, 잠금, 활성 아님)은 사진 정리와 같고, 사진을 정리하지 않은 실행(다른 실행이 증거로 참조하는 실행 포함)은 이력도 남긴다. 지우기 전에 실행 폴더에 `journal_pruned.json`(지운 경로, 바이트)을 남기므로 중간에 멈춘 삭제는 다음 `--apply`가 마저 지운다. 이 표시가 있는 실행은 `--export-from`·`--resume-from` 모두 "이미 내보낸 결과"라는 오류로 거부한다(종료 코드 2, 3). 보고서의 `journal_pruned`(실행, 경로, 바이트)·`journal_prunable`(미리보기)·`journal_kept`(사유)에 남는다. 이력을 지운 실행에서 잃는 것은 이력의 중간 기록(요청 기록의 변화, 이벤트 순서)뿐이다. 파이프라인 LIVE 캡처는 완료 실행의 이력도 읽을 수 있으므로, 이 정리는 LIVE 캡처를 쓰지 않는 운영을 전제로 한다.
 
 수집 중에는 수집기와 같은 `.collection.lock`을 잡지 못해 거부된다. 삭제는 `.deleting-<이름>`으로 이름을 바꾼 뒤 지우고, 중간에 멈춘 삭제는 다음 `--apply`에서 마저 지운다. 정렬 기준은 `checkpoint_state.json`의 `updated_at`(완료 시각)이다. 삭제한 수집분은 재수집 없이 재추출할 수 없다.
 
@@ -239,7 +241,7 @@ python run_collector.py --export-from "data/danawa/<job_id>"
 
 동일 출력 루트의 수집 단계에는 OS 잠금이 있다. **`--new-run`만으로 동시 실행할 수 없다.** 별도 수집은 `--output data/danawa_sample`처럼 출력 루트도 나눈다. 같은 이미지 출력·공유 캐시에 여러 다운로드 프로세스를 동시에 실행하지 않는다.
 
-재개 준비는 이력 복원 비율·경과 시간을 출력하고 저장 완료한 상품 파일의 전체 재검사를 생략한다. 외부 삭제·손상이 의심되면 `--repair-files`로 전체 검사한다. `checkpoint_state.json`의 running만으로 프로세스 생존을 판단하지 않는다. [저장·잠금·복구 상세](docs/checkpoint.md)
+재개 준비는 이력 복원 비율·경과 시간을 출력한다. 상품별 파일은 만들지 않으므로 복구할 것이 없다. `--repair-files`는 안내만 출력하고 수집 없이 0으로 끝난다. `checkpoint_state.json`의 running만으로 프로세스 생존을 판단하지 않는다. [저장·잠금·복구 상세](docs/checkpoint.md)
 
 종료 코드는 서버 실행기가 다음 동작을 정하는 계약이다.
 

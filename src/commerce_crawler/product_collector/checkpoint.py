@@ -9,11 +9,20 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import time
 from uuid import uuid4
 
-from .storage import atomic_json, images_pruned, write_jsonl
+from .storage import atomic_json, images_pruned, journal_pruned, write_jsonl
+
+# jsonl-v2: the journal is the only copy of the records until export (no per-product files) and
+# checkpoint_state.commit is the last event saved in it. jsonl-v1 runs (with product_raw/ and products/)
+# still open; their old per-product files are no longer updated.
+STORAGE = 'jsonl-v2'
+STORAGE_FORMATS = ('jsonl-v1', STORAGE)
+JOURNAL_PRUNED_MESSAGE = ('체크포인트 이력(checkpoint_events.jsonl)을 정리(prune)한 실행입니다. 재개·내보내기는 하지 않습니다. '
+                          '실행 폴더의 product_raw.jsonl·products.jsonl·run_report.json이 이미 내보낸 결과입니다: {}')
 
 
 def encoded(value):
@@ -53,14 +62,18 @@ def writer_lock(path):
 
 
 class CollectionCheckpoint:
-    def __init__(self, directory, adapter=None, config=None, readonly=False, progress=None, repair_files=False):
+    def __init__(self, directory, adapter=None, config=None, readonly=False, progress=None):
         self.directory, self.adapter = Path(directory), adapter
         self.progress = progress
         started = time.monotonic()
         self.manifest = self.directory / 'run_config.json'
         self.journal = self.directory / 'checkpoint_events.jsonl'
+        if journal_pruned(self.directory):
+            raise ValueError(JOURNAL_PRUNED_MESSAGE.format(self.directory))
         if self.manifest.exists():
             saved = json.loads(self.manifest.read_text(encoding='utf-8'))
+            if saved.get('storage') not in STORAGE_FORMATS:
+                raise ValueError(f"지원하지 않는 체크포인트 저장 형식입니다: {saved.get('storage')}")
             if config is not None and encoded(saved['config']) != encoded(config):
                 raise ValueError('기존 작업과 설정이 다릅니다. 같은 설정 또는 --new-run을 사용해주세요.')
             self.job_id = saved['job_id']
@@ -69,24 +82,25 @@ class CollectionCheckpoint:
         else:
             self.directory.mkdir(parents=True, exist_ok=True)
             self.job_id = self.directory.name
-            atomic_json(self.manifest, {'job_id': self.job_id, 'storage': 'jsonl-v1', 'config': config})
+            atomic_json(self.manifest, {'job_id': self.job_id, 'storage': STORAGE, 'config': config})
         # (source, product_id) -> (line offset, position in the event's records, seq, detail_status, category ids),
         # in first-appearance order like the record dictionaries it replaces.
         self.index, self.categories, self.requests = {}, {}, {}
         self.report, self.sequence = {}, 0
         self._cached = (None, None)  # the last event read back: (line offset, event)
+        self._stream = None  # export_checkpoint reads through one open handle (prune may remove the path)
         self.status = 'running'
-        files_commit = 0
+        commit = 0
         state = self.directory / 'checkpoint_state.json'
         if state.exists():
             saved_state = json.loads(state.read_text(encoding='utf-8'))
             self.status = saved_state['status']
-            # Legacy writers also saved state only AFTER both product files.
             if saved_state.get('job_id') == self.job_id:
-                files_commit = saved_state.get('commit', 0)
-            if type(files_commit) is not int or files_commit < 0:
+                commit = saved_state.get('commit', 0)
+            if type(commit) is not int or commit < 0:
                 raise ValueError('체크포인트 저장 완료 지점이 올바르지 않습니다.')
-        pending_files = set()
+        if commit and not self.journal.exists():
+            raise ValueError(f'체크포인트 이력(checkpoint_events.jsonl)이 없습니다: {self.directory}')
         if self.journal.exists():
             total_bytes = self.journal.stat().st_size
             read_bytes, last_progress = 0, started
@@ -105,8 +119,6 @@ class CollectionCheckpoint:
                     if event['seq'] != self.sequence + 1 or hashlib.sha256(encoded(event).encode()).hexdigest() != envelope['sha256']:
                         raise ValueError('체크포인트 이력의 순서 또는 해시가 맞지 않습니다.')
                     self._apply(event, offset)
-                    if not readonly and event['seq'] > files_commit:
-                        pending_files.update(self.key(row['raw']) for row in event['records'])
                     now = time.monotonic()
                     if now - last_progress >= 1:
                         self._notify('checkpoint_read', completed=read_bytes, total=total_bytes,
@@ -114,22 +126,14 @@ class CollectionCheckpoint:
                         last_progress = now
             self._notify('checkpoint_read', completed=read_bytes, total=total_bytes,
                          elapsed=time.monotonic() - started)
-        if files_commit > self.sequence:
+        if commit > self.sequence:
             raise ValueError('저장 완료 지점보다 체크포인트 이력이 짧습니다. 기존 파일을 확인해주세요.')
         self.request_base = max(self.requests, default=0)
         # Encoded attempts of this process. The leading run that was finished when it was saved
         # never changes again and is not encoded on later saves (_changed_requests).
         self.attempt_versions, self._stable_attempts = {}, 0
         self.category_versions = {key: encoded(value) for key, value in self.categories.items()}
-        self._pending_files = pending_files
-        if not readonly:
-            # The journal is authoritative. Completed mirrors need no startup reads.
-            # --repair-files also checks externally removed/corrupted old mirrors.
-            self._materialize(list(self.index) if repair_files else pending_files,
-                              check_existing=True, show_progress=True)
-            if pending_files or repair_files:
-                self.state(self.status)
-            self._pending_files.clear()
+        # The journal is the only record store: nothing is rebuilt on startup.
         self._notify('checkpoint_ready', elapsed=time.monotonic() - started)
 
     def _notify(self, stage, **values):
@@ -156,40 +160,17 @@ class CollectionCheckpoint:
         self.report = event['report']
         self.sequence = event['seq']
 
-    def _materialize(self, keys, check_existing=False, show_progress=False):
-        total = len(keys) if show_progress else 0
-        started = last_progress = time.monotonic()
-        if show_progress:
-            self._notify('checkpoint_files', completed=0, total=total, elapsed=0)
-            if total == 0:
-                return
-        for index, key in enumerate(keys, 1):
-            name = f'{key[0]}_{key[1]}.json'
-            row = self.row(key)
-            for folder, value in (('product_raw', row['raw']), ('products', row['normalized'])):
-                path = self.directory / folder / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                if check_existing:
-                    try:
-                        if json.loads(path.read_text(encoding='utf-8')) == value:
-                            continue
-                    except (OSError, ValueError):
-                        pass
-                atomic_json(path, value)
-            now = time.monotonic()
-            if show_progress and now - last_progress >= 1:
-                self._notify('checkpoint_files', completed=index, total=total, elapsed=now - started)
-                last_progress = now
-        if show_progress:
-            self._notify('checkpoint_files', completed=total, total=total, elapsed=time.monotonic() - started)
-
     def row(self, key):
         """The latest saved {'raw', 'normalized'} of a product. Shared with the read cache: do not mutate."""
         offset, position, seq = self.index[key][:3]
         if self._cached[0] != offset:
-            with self.journal.open('rb') as stream:
-                stream.seek(offset)
-                event = json.loads(stream.readline().decode('utf-8'))['event']
+            if self._stream is not None:
+                self._stream.seek(offset)
+                event = json.loads(self._stream.readline().decode('utf-8'))['event']
+            else:
+                with self.journal.open('rb') as stream:
+                    stream.seek(offset)
+                    event = json.loads(stream.readline().decode('utf-8'))['event']
             self._cached = (offset, event)
         event = self._cached[1]
         records = event['records']
@@ -277,9 +258,6 @@ class CollectionCheckpoint:
         while done.get(self._stable_attempts):
             self.attempt_versions.pop(self._stable_attempts)
             self._stable_attempts += 1
-        self._pending_files.update(self.key(row['raw']) for row in frozen['records'])
-        self._materialize(self._pending_files)
-        self._pending_files.clear()
         self.state('running')
 
     def state(self, status, error=None):
@@ -322,7 +300,7 @@ class CollectionCheckpoint:
 
 
 @contextmanager
-def open_collection(output, adapter, config, resume_from=None, new_run=False, progress=None, repair_files=False,
+def open_collection(output, adapter, config, resume_from=None, new_run=False, progress=None,
                     image_policy_version=None):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
@@ -340,6 +318,8 @@ def open_collection(output, adapter, config, resume_from=None, new_run=False, pr
             # prune may move the run between the check above and this lock; never start it empty.
             if resuming and not (directory / 'run_config.json').is_file():
                 raise ValueError(f'재개할 체크포인트가 정리되었습니다: {directory}')
+            if resuming and journal_pruned(directory):
+                raise ValueError(JOURNAL_PRUNED_MESSAGE.format(directory))
             if resuming and images_pruned(directory / 'media'):
                 raise ValueError(f'사진 파일을 정리한(prune) 실행은 재개하지 않습니다: {directory}')
             images = directory / 'media' / 'image_settings.json'
@@ -351,10 +331,10 @@ def open_collection(output, adapter, config, resume_from=None, new_run=False, pr
                                      f'재개하지 않습니다. python -m product_collector.abandon --output <출력 경로> '
                                      f'--run "{directory}" 로 포기한 뒤 --new-run으로 새 실행을 시작해주세요.')
             saved = directory / 'checkpoint_state.json'
-            # Read before the checkpoint opens: opening may rewrite the state (file repair) and drop the mark.
+            # Read before the checkpoint opens, which refuses a different setting with a less useful message.
             if resuming and saved.is_file() and json.loads(saved.read_text(encoding='utf-8')).get('status') == ABANDONED:
                 raise ValueError(f'포기한 실행은 재개하지 않습니다. 새 실행은 --new-run으로 시작해주세요: {directory}')
-            store = CollectionCheckpoint(directory, adapter, config, progress=progress, repair_files=repair_files)
+            store = CollectionCheckpoint(directory, adapter, config, progress=progress)
             store.output = output  # shared files of the root (detail observation index) are written under the lock
             atomic_json(active, {'directory': str(directory.resolve())})
             try:
@@ -421,6 +401,27 @@ def abandon_run(output, directory=None, reason=None):
 
 
 def export_checkpoint(directory):
+    """Readable while collecting (no collector lock). The journal is read through one handle opened
+    before checking the prune mark, so a prune removing the path meanwhile does not cut the export short
+    (the handle keeps the file on POSIX; on Windows the open file refuses the removal). A failed export
+    leaves no partial folder."""
     directory = Path(directory).resolve()
     store = CollectionCheckpoint(directory, readonly=True)
-    return store.export_to(directory / 'exports' / uuid4().hex[:12])
+    target = directory / 'exports' / uuid4().hex[:12]
+    if not store.journal.exists() and store.sequence == 0:
+        return store.export_to(target)  # nothing saved yet
+    try:
+        stream = store.journal.open('rb')
+    except FileNotFoundError:
+        raise ValueError(JOURNAL_PRUNED_MESSAGE.format(directory)) from None
+    with stream:
+        if journal_pruned(directory):
+            raise ValueError(JOURNAL_PRUNED_MESSAGE.format(directory))
+        store._stream, store._cached = stream, (None, None)
+        try:
+            return store.export_to(target)
+        except BaseException:
+            shutil.rmtree(target, ignore_errors=True)
+            raise
+        finally:
+            store._stream = None

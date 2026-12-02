@@ -19,6 +19,17 @@ def images_pruned(media: Path) -> bool:
     return (Path(media) / IMAGES_PRUNED).is_file()
 
 
+# In a run folder: prune removed the checkpoint journal (and any per-product files of the older layout)
+# of a loaded run whose images were pruned. Written before removing, so an interrupted removal is finished later.
+JOURNAL_PRUNED = "journal_pruned.json"
+# Files the journal step removes; product_raw/ and products/ exist only in runs of the jsonl-v1 layout.
+JOURNAL_PRUNED_PATHS = ("checkpoint_events.jsonl", "product_raw", "products")
+
+
+def journal_pruned(directory: Path) -> bool:
+    return (Path(directory) / JOURNAL_PRUNED).is_file()
+
+
 def read_jsonl(path: Path, tolerate_interruption=False) -> list[dict]:
     rows = []
     for line in path.read_text(encoding="utf-8-sig").splitlines():

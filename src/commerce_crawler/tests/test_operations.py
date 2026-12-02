@@ -11,7 +11,7 @@ import requests
 
 from product_collector.__main__ import main
 from product_collector.abandon import main as abandon_main
-from product_collector.checkpoint import CollectionCheckpoint, abandon_run, writer_lock
+from product_collector.checkpoint import CollectionCheckpoint, abandon_run, export_checkpoint, writer_lock
 from product_collector.core import categories_incomplete, run_result
 from product_collector.prune import prune_runs
 from product_collector.media import localize_images
@@ -185,10 +185,9 @@ class AbandonTests(unittest.TestCase):
             self.assertFalse((harness.root / 'out' / 'active_run.json').exists())
             self.assertEqual(state(target)['abandon_reason'], 'template body changed')
             marked = (target / 'checkpoint_state.json').read_bytes()
-            for options in (('--resume-from', str(target)), ('--resume-from', str(target), '--repair-files')):
-                code, _ = harness.run('out', FIRST, first_pages(), *options)
-                self.assertEqual(code, 3)  # an abandoned run is not resumed, nor its state rewritten
-                self.assertEqual((target / 'checkpoint_state.json').read_bytes(), marked)
+            code, _ = harness.run('out', FIRST, first_pages(), '--resume-from', str(target))
+            self.assertEqual(code, 3)  # an abandoned run is not resumed, nor its state rewritten
+            self.assertEqual((target / 'checkpoint_state.json').read_bytes(), marked)
             self.assertEqual(harness.run('out', FIRST, first_pages())[0], 0)
             self.assertEqual(len(harness.runs('out')), 2)
 
@@ -299,6 +298,8 @@ class PruneImagesTests(unittest.TestCase):
             images = len(list((target / 'media/images').iterdir()))
             dry = prune_runs(harness.root / 'out', keep=2)
             self.assertEqual(sorted(dry['images_prunable']), sorted(r.name for r in runs))
+            # The images go first; the same --apply then removes the journal, so the preview names it too.
+            self.assertEqual(sorted(dry['journal_prunable']), sorted(r.name for r in runs))
             self.assertTrue((target / 'media/images').is_dir())
             report = prune_runs(harness.root / 'out', keep=2, apply=True)
             self.assertEqual(report['deleted'], [])
@@ -309,7 +310,12 @@ class PruneImagesTests(unittest.TestCase):
             self.assertGreater(done[target.name]['bytes'], 0)
             self.assertFalse((target / 'media/images').exists() or (target / 'media/categories').exists())
             remaining = sorted(p.relative_to(target).as_posix() for p in target.rglob('*') if p.is_file())
-            self.assertEqual(sorted(set(remaining) - {'media/images_pruned.json'}), kept_files)
+            # The journal of a kept loaded run goes right after its images (jsonl files are the export).
+            self.assertEqual(sorted(set(remaining) - {'media/images_pruned.json', 'journal_pruned.json'}),
+                             sorted(set(kept_files) - {'checkpoint_events.jsonl'}))
+            self.assertEqual(sorted(item['run'] for item in report['journal_pruned']), sorted(r.name for r in runs))
+            self.assertEqual(json.loads((target / 'journal_pruned.json').read_text(encoding='utf-8'))['paths'],
+                             ['checkpoint_events.jsonl'])
             pruned = json.loads((target / 'media/images_pruned.json').read_text(encoding='utf-8'))
             self.assertEqual((pruned['job_id'], pruned['files']), (target.name, images))
             # Verification knows the files are gone on purpose; the manifest and links still pass.
@@ -318,6 +324,7 @@ class PruneImagesTests(unittest.TestCase):
             # Nothing to do the second time.
             again = prune_runs(harness.root / 'out', keep=2, apply=True)
             self.assertNotIn('images_pruned', again)
+            self.assertNotIn('journal_pruned', again)
 
     def test_a_pruned_run_is_not_resumed_and_the_next_run_downloads_again(self):
         with tempfile.TemporaryDirectory() as root:
@@ -374,6 +381,110 @@ class PruneImagesTests(unittest.TestCase):
             report = prune_runs(harness.root / 'out', keep=2, apply=True)
             self.assertEqual(report['images_kept'], {runs[0].name: 'referenced_evidence'})
             self.assertTrue((runs[0] / 'media/images').is_dir())
+            # Its journal stays too: only a run whose images were pruned loses it.
+            self.assertEqual(report['journal_kept'], {runs[0].name: 'images_not_pruned'})
+            self.assertTrue((runs[0] / 'checkpoint_events.jsonl').is_file())
+
+
+class PruneJournalTests(unittest.TestCase):
+    def loaded_run(self, root):
+        harness = Harness(Path(root))
+        self.assertEqual(harness.run('out', FIRST, first_pages())[0], 0)
+        target = harness.runs('out')[0]
+        seal(target)
+        return harness, target
+
+    def test_an_older_layout_run_loses_its_product_files_with_the_journal(self):
+        with tempfile.TemporaryDirectory() as root:
+            harness, target = self.loaded_run(root)
+            for folder in ('product_raw', 'products'):
+                (target / folder).mkdir()
+                (target / folder / 'danawa_11.json').write_text('{}', encoding='utf-8')
+            report = prune_runs(harness.root / 'out', keep=2, apply=True)
+            self.assertEqual(report['journal_pruned'][0]['paths'], ['checkpoint_events.jsonl', 'product_raw', 'products'])
+            self.assertGreater(report['journal_pruned'][0]['bytes'], 0)
+            self.assertFalse(any((target / name).exists() for name in ('checkpoint_events.jsonl', 'product_raw', 'products')))
+            # Still a loaded run with its exported files: kept, readable for detail reuse and reprocess.
+            self.assertEqual(prune_runs(harness.root / 'out', keep=2)['kept'][target.name], 'newest_loaded')
+            for name in ('product_raw.jsonl', 'products.jsonl', 'run_report.json', 'checkpoint_state.json'):
+                self.assertTrue((target / name).is_file())
+
+    def test_an_interrupted_removal_is_finished_by_the_next_prune(self):
+        with tempfile.TemporaryDirectory() as root:
+            harness, target = self.loaded_run(root)
+            journal = target / 'checkpoint_events.jsonl'
+            original = Path.unlink
+            def unlink(path, *args, **kwargs):
+                if path == journal:
+                    raise OSError('killed while removing')
+                return original(path, *args, **kwargs)
+            with patch.object(Path, 'unlink', unlink):
+                report = prune_runs(harness.root / 'out', keep=2, apply=True)
+            self.assertEqual(report['journal_kept'], {target.name: 'in_use'})
+            self.assertTrue((target / 'journal_pruned.json').is_file() and journal.is_file())
+            report = prune_runs(harness.root / 'out', keep=2, apply=True)
+            self.assertEqual(report['journal_pruned'][0]['paths'], ['checkpoint_events.jsonl'])
+            self.assertFalse(journal.exists())
+            self.assertNotIn('journal_pruned', prune_runs(harness.root / 'out', keep=2, apply=True))
+
+    def test_an_unloaded_run_keeps_its_journal(self):
+        with tempfile.TemporaryDirectory() as root:
+            harness = Harness(Path(root))
+            self.assertEqual(harness.run('out', FIRST, first_pages())[0], 0)
+            target = harness.runs('out')[0]
+            report = prune_runs(harness.root / 'out', keep=2, apply=True)
+            self.assertNotIn('journal_pruned', report)
+            self.assertTrue((target / 'checkpoint_events.jsonl').is_file())
+            seal(target)
+            prune_runs(harness.root / 'out', keep=2, apply=True)  # images go, then the journal
+            self.assertFalse((target / 'checkpoint_events.jsonl').exists())
+
+    def test_a_dry_run_lists_without_removing(self):
+        with tempfile.TemporaryDirectory() as root:
+            harness, target = self.loaded_run(root)
+            journal = target / 'checkpoint_events.jsonl'
+            first = prune_runs(harness.root / 'out', keep=2, apply=True)
+            self.assertEqual(first['journal_pruned'][0]['run'], target.name)
+            # A run whose images went earlier (before this release) and still has its journal:
+            journal.write_text('\n', encoding='utf-8')
+            (target / 'journal_pruned.json').unlink()
+            dry = prune_runs(harness.root / 'out', keep=2)
+            self.assertEqual(dry['journal_prunable'], [target.name])
+            self.assertTrue(journal.is_file())
+
+    def test_export_and_resume_of_a_pruned_journal_are_refused_clearly(self):
+        with tempfile.TemporaryDirectory() as root:
+            harness, target = self.loaded_run(root)
+            prune_runs(harness.root / 'out', keep=2, apply=True)
+            with self.assertRaisesRegex(ValueError, '정리'):
+                export_checkpoint(target)
+            with self.assertRaisesRegex(ValueError, '정리'):
+                CollectionCheckpoint(target, readonly=True)
+            code, _ = harness.run('out', FIRST, first_pages(), '--resume-from', str(target))
+            self.assertEqual(code, 3)
+            self.assertFalse((target / 'exports').exists())
+
+    def test_a_failed_export_leaves_no_partial_folder(self):
+        with tempfile.TemporaryDirectory() as root:
+            harness = Harness(Path(root))
+            self.assertEqual(harness.run('out', FIRST, first_pages())[0], 0)
+            target = harness.runs('out')[0]
+            with patch('product_collector.checkpoint.atomic_json', side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):
+                    export_checkpoint(target)
+            self.assertEqual(list((target / 'exports').iterdir()) if (target / 'exports').exists() else [], [])
+            exported = export_checkpoint(target)
+            self.assertEqual((exported / 'product_raw.jsonl').read_bytes(), (target / 'product_raw.jsonl').read_bytes())
+
+
+class RepairFilesTests(unittest.TestCase):
+    def test_the_old_option_only_explains_and_collects_nothing(self):
+        with tempfile.TemporaryDirectory() as root:
+            harness = Harness(Path(root))
+            code, session = harness.run('out', FIRST, first_pages(), '--repair-files')
+            self.assertEqual(code, 0)
+            self.assertEqual(session.calls, [])
+            self.assertFalse((harness.root / 'out').exists() and any((harness.root / 'out').iterdir()))
 
 
 if __name__ == '__main__':

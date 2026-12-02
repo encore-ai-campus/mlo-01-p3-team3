@@ -1,23 +1,23 @@
 # 파일 저장·중단 확인·재개
 
-2026-10-16 구현 기준이다. SQLite를 사용하지 않고 기존 jsonl-v1 형식을 유지한다. 기본 명령은 [README](../README.md), 사진 단계는 [다운로드 문서](image_localization.md)를 따른다.
+2026-10-16 구현 기준이며, 2026-11-03 저장 형식 `jsonl-v2`(상품별 파일 폐지, 상위 설계 `crawler-optimization/run-storage.md` 로직 6)를 반영했다. SQLite를 사용하지 않는다. 기본 명령은 [README](../README.md), 사진 단계는 [다운로드 문서](image_localization.md)를 따른다.
 
 ## 실시간 저장과 통합 출력
 
-시작 시 data/danawa/<job_id>/를 만든다. 목록 한 페이지 또는 상세 한 상품 처리 후 체크섬이 있는 checkpoint_events.jsonl 기록을 디스크에 반영하고, 상품별 원본·정규화 JSON을 교체한 뒤 checkpoint_state.json을 갱신한다.
+시작 시 data/danawa/<job_id>/를 만든다. 목록 한 페이지 또는 상세 한 상품 처리 후 체크섬이 있는 checkpoint_events.jsonl 기록을 디스크에 반영(fsync)하고 checkpoint_state.json을 갱신한다. 이력이 상품 기록의 유일한 저장소이고, 통합 jsonl은 종료·중단·내보내기 때 이력에서 만든다.
 
 | 경로 | 의미 |
 |---|---|
-| `run_config.json` | 작업 ID·jsonl-v1 형식·수집 설정 |
+| `run_config.json` | 작업 ID·저장 형식(`storage`: 새 실행 `jsonl-v2`, 이전 실행 `jsonl-v1`)·수집 설정 |
 | `checkpoint_events.jsonl` | 원본/가공 결과·카테고리·요청 결과·보고서의 재개 이력 |
-| `checkpoint_state.json` | 저장 완료 commit·상태·상품 수·카테고리별 마지막 완료 페이지 |
-| `product_raw/danawa_<id>.json` | 원본 상품. 목록·상세 추가에 따라 갱신 |
-| `products/danawa_<id>.json` | 같은 상품의 가공 필드·원본 연결 해시 |
+| `checkpoint_state.json` | 저장 완료 commit(이력에 저장한 마지막 seq)·상태·상품 수·카테고리별 마지막 완료 페이지 |
+| `product_raw/`, `products/` | `jsonl-v1` 실행에만 있는 상품별 JSON. 더 갱신하지 않으며 prune이 이력과 함께 지운다 |
+| `journal_pruned.json` | prune이 이력(과 상품별 파일)을 지운 실행의 표시. 재개·내보내기 거부 |
 | `details/<id>/<수집 시각>.json.gz` | 상세 응답 HTML 전체·URL·수집 시각(gzip). 상품 기록보다 먼저 저장하므로 재개 시 건너뛴 상세도 남아 있음. 재시도 응답은 새 파일이라 이전 스냅샷이 쓴 HTML을 바꾸지 않음 |
 | `product_raw.jsonl`, `products.jsonl`, `run_report.json` | 정상 종료·수집 Ctrl+C·내보내기에서 만든 통합 결과 |
 | `exports/<snapshot_id>/` | 실행 중 요청한 시점의 통합 내보내기 |
 
-JSONL은 JSON 배열 하나가 아니라 한 줄에 상품 JSON 한 건을 기록한다. 강제 종료로 마지막 이력 줄이 잘리면 완성된 기록까지 복원한다. 상품 파일 교체가 덜 끝났으면 이력에서 해당 파일을 복구한다. 이력 순서·체크섬이 맞지 않으면 오류로 알린다.
+JSONL은 JSON 배열 하나가 아니라 한 줄에 상품 JSON 한 건을 기록한다. 강제 종료로 마지막 이력 줄이 잘리면 완성된 기록까지 복원한다. 이력 fsync 뒤 state 갱신 전에 끝났으면 재개는 이력의 마지막 기록부터 이어 가고, 다음 저장이 commit을 따라잡는다. 이력 순서·체크섬이 맞지 않거나 commit이 이력보다 앞서면(이력 삭제 포함) 오류로 알린다.
 
 수집 중 원본·정규화 폴더를 따로 복사하면 시점이 달라질 수 있다. 전달·적재에는 같은 완료 기록으로 생성한 스냅샷을 사용한다.
 
@@ -59,7 +59,7 @@ config/my_categories.json은 실제로 준비한 파일 경로로 바꾼다. 정
 
 ## 재개 준비 성능
 
-준비 중 [이력 복원]에 읽은 MB·비율·상품 수·경과 시간을 약 1초 간격으로 출력한다. 기존 작성자도 상품 파일 갱신 후 state.commit을 저장했으므로 그 지점까지의 개별 파일은 재개 때 다시 열지 않는다. 이력만 기록되고 파일 갱신이 덜 끝난 상품만 검사·복구한다. 완료 지점이 없으면 전체 복구, 완료 지점이 이력보다 앞서면 오류로 처리한다.
+준비 중 [이력 복원]에 읽은 MB·비율·상품 수·경과 시간을 약 1초 간격으로 출력한다. 상품별 파일을 열거나 다시 쓰지 않는다(`jsonl-v1` 실행도 같다). 완료 지점이 이력보다 앞서면 오류로 처리한다.
 
 ## 메모리 사용
 
@@ -70,9 +70,16 @@ config/my_categories.json은 실제로 준비한 파일 경로로 바꾼다. 정
 - JSONL 내보내기, 이미지 단계의 products_with_local_images.jsonl 작성, verify_assets, --reprocess-from은 한 줄씩 처리한다. 이미지 단계는 products.jsonl을 다시 읽으며 manifest를 쓰고, 다시 읽은 바이트의 해시가 처음과 다르면 manifest를 교체하지 않고 멈춘다. 재추출 결과는 출력 루트의 `.staging-<job_id>/`에 쓴 뒤 실행 폴더로 옮겨 쓰고, 끝나면 지운다.
 - 요청 기록은 끝난 요청의 연속 앞부분을 다음 저장부터 다시 인코딩하지 않는다. 요청이 모든 필드를 채운 뒤 완료 표시를 남기므로 건너뛴 요청은 최종 상태로 저장된 것이다.
 - 남는 메모리는 색인(상품당 수백 B), 요청 기록, 이미지 URL별 상태다. 재개 시 이력 전체를 읽고 해시를 검증하는 시간은 그대로다.
-- 산출물(checkpoint_events.jsonl, product_raw.jsonl, products.jsonl, 상품별 JSON, checkpoint_state.json, products_with_local_images.jsonl)의 바이트는 이전 구현과 같다(`tests/test_memory_equivalence.py`).
+- 산출물(checkpoint_events.jsonl, product_raw.jsonl, products.jsonl, checkpoint_state.json, products_with_local_images.jsonl)의 바이트는 이전 구현과 같다(`tests/test_memory_equivalence.py`). `jsonl-v2`에서 빠진 것은 상품별 JSON뿐이다.
 
-외부에서 오래된 상품 파일을 삭제·수정한 경우 기본 재개는 이미 완료된 파일을 전수 검사하지 않는다. 이때만 같은 명령에 --repair-files를 추가한다. 전체 상품 파일을 읽으므로 준비가 오래 걸릴 수 있다.
+`--repair-files`는 더 쓰지 않는다. 안내만 출력하고 수집 없이 0으로 끝난다.
+
+## 저장 형식과 되돌리기
+
+- 새 실행은 `run_config.json`의 `storage`가 `jsonl-v2`다. 이 릴리스는 `jsonl-v1`과 `jsonl-v2`를 모두 열고, 그 밖의 값은 거부한다.
+- `jsonl-v1` 실행을 이 릴리스로 재개하면 상품별 파일은 그대로 두고 더 갱신하지 않는다. 형식 표시도 바꾸지 않는다.
+- **옛 릴리스로 되돌릴 때:** 옛 릴리스는 `jsonl-v2`를 거부하지 못하고 상품별 파일이 있다고 가정한다(그 파일을 읽는 업무 경로는 없다). 그래서 진행 중인 `jsonl-v2` 실행은 옛 릴리스로 재개하지 않는다. 서버 실행기에 `HOLD`를 두고, 그 실행을 `abandon`한 뒤 옛 릴리스를 설치하고 `HOLD`를 풀어 새 실행으로 시작한다. 완료된 실행은 영향이 없다(jsonl은 같은 형식).
+- **파이프라인 LIVE 캡처:** LIVE 읽기(`data_pipeline/product_pipeline/journal.py`, `data_pipeline_v2/pipeline_v2/legacy/journal.py`의 `identity`)는 `storage == 'jsonl-v1'`만 받는다. 이력 줄 형식은 바뀌지 않았으므로, LIVE를 다시 쓰게 되면 그쪽이 `jsonl-v2`도 받도록 고친다. 현재 서버 경로(handoff → `prepare`/ingest)는 `storage`를 보지 않는다.
 
 2026-10-16 상품 1,741개·이력 64개 표본에서 이전 커밋 45e7838과 비교했다. 상품 파일 읽기 3,482→0회, 준비 및 복사 87.56→0.40초였다. 원본을 수정하거나 HTTP 요청을 하지 않았으며 전체 65,498개 실행 시간을 보장하는 결과는 아니다. [검증 기록](validation_results.md)
 
@@ -80,4 +87,4 @@ config/my_categories.json은 실제로 준비한 파일 경로로 바꾼다. 정
 
 SQLite 형식의 기존 작업은 자동 변환·재개하지 않는다. run_config.json이 없는 작업은 오류로 알리고 원본 자료를 보존한다. 파일 체크포인트의 run_config.json과 checkpoint_events.jsonl이 있는지 확인하며 checkpoint_state.json만으로 원본을 복구할 수는 없다.
 
-개별 상품 JSON은 수집 중 갱신되므로 불변 MongoDB 원천과 같지 않다. DB·Kafka 적재의 체크포인트는 향후 별도로 관리한다. 자동 프로세스 재시작이나 예약 실행은 현재 구현하지 않았다. 테스트는 test_checkpoint.py, test_checkpoint_index.py, test_file_parallel.py, test_resume_startup.py, test_memory_equivalence.py에 있으며 [실행 방법](../README.md)을 따른다.
+DB·Kafka 적재의 체크포인트는 향후 별도로 관리한다. 자동 프로세스 재시작이나 예약 실행은 현재 구현하지 않았다. 테스트는 test_checkpoint.py, test_checkpoint_index.py, test_file_parallel.py, test_resume_startup.py, test_memory_equivalence.py에 있으며 [실행 방법](../README.md)을 따른다.

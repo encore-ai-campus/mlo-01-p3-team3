@@ -14,6 +14,12 @@ media/categories/ hard links. The loader put the images in object storage; the m
 history stay, and media/images_pruned.json tells verification and resume that the files are gone on purpose.
 The same lock, active-run and reference checks apply.
 
+A kept loaded run whose images were pruned then loses its checkpoint journal (checkpoint_events.jsonl)
+and, in runs of the older jsonl-v1 layout, its per-product files (product_raw/, products/): the jsonl
+files are the exported result, and images_pruned.json already refuses a resume or an image retry.
+journal_pruned.json is written before removing (an interrupted removal is finished by the next prune);
+an export from such a run is refused with a clear message.
+
 With --prune-abandoned (off by default) a run marked abandoned, or a partial run, is deleted too
 when it was last updated before the newest completed and loaded run, with the same lock and
 reference checks. Without a loaded run nothing of the kind is deleted.
@@ -28,7 +34,8 @@ import shutil
 
 from .checkpoint import HANDOFF_DIR, LOADED_MARKER, writer_lock
 from .core import utc_now
-from .storage import IMAGE_BYTE_DIRS, IMAGES_PRUNED, atomic_json
+from .storage import (IMAGE_BYTE_DIRS, IMAGES_PRUNED, JOURNAL_PRUNED, JOURNAL_PRUNED_PATHS, atomic_json,
+                      images_pruned)
 
 LOADED_SCHEMA = 1
 # The marker's target for the operating database (fixed by the loader). environment_id is for audit only.
@@ -211,6 +218,62 @@ def _prune_images(directory, active_dir):
     return None, {'run': directory.name, 'folders': folders, 'files': files, 'bytes': size}
 
 
+def _journal_leftovers(directory):
+    """Journal and per-product paths still in a run, with their bytes (files counted by name)."""
+    found, size = [], 0
+    for name in JOURNAL_PRUNED_PATHS:
+        path = directory / name
+        if path.is_file():
+            found.append(name)
+            size += path.stat().st_size
+        elif path.is_dir():
+            found.append(name)
+            for root, _, files in os.walk(path):
+                for file in files:
+                    try:
+                        size += os.lstat(os.path.join(root, file)).st_size
+                    except OSError:
+                        pass
+    return found, size
+
+
+def _journal_reason(directory, active_dir):
+    """Reason a kept loaded run keeps its journal, or None when it may go."""
+    reason, _ = _ineligible(directory, directory, active_dir)
+    if reason:
+        return reason
+    # The image marker refuses a resume and an image retry, the only readers of the journal left.
+    if not images_pruned(directory / 'media'):
+        return 'images_not_pruned'
+    return None
+
+
+def _prune_journal(directory, active_dir):
+    """Remove the journal (and old per-product files) of a kept loaded run, else the reason they stay."""
+    try:
+        with _run_locks(directory):
+            reason = _journal_reason(directory, active_dir)
+            if reason:
+                return reason, None
+            paths, size = _journal_leftovers(directory)
+            if not paths:
+                return None, None
+            marker = directory / JOURNAL_PRUNED
+            if not marker.is_file():
+                job = (_read(directory / 'run_config.json') or {}).get('job_id')
+                atomic_json(marker, {'schema_version': 1, 'job_id': job, 'pruned_at': utc_now(),
+                                     'paths': paths, 'bytes': size})
+            for name in paths:
+                path = directory / name
+                if path.is_dir():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink(missing_ok=True)
+    except (ValueError, OSError):
+        return 'in_use', None
+    return None, {'run': directory.name, 'paths': paths, 'bytes': size}
+
+
 def _delete_in_order(runs, delete, active_dir, kept, stale_before=None):
     """Delete a run only after every run that reads its pages is gone, so a referencing run
     that has to stay (in use, changed meanwhile) keeps its evidence too."""
@@ -314,6 +377,29 @@ def prune_runs(output, keep=2, apply=False, prune_abandoned=False):
                     report.setdefault('images_kept', {})[directory.name] = reason
             if pruned:
                 report['images_pruned'] = pruned
+        # Then the journal of kept loaded runs whose images are gone (now or by an earlier prune).
+        journal = [directory for _, directory in loaded[:keep]
+                   if kept.get(directory.name) == 'newest_loaded' and _journal_leftovers(directory)[0]]
+        if journal and not apply:
+            # The same --apply removes the images first, so a run listed in images_prunable loses its journal too.
+            images_next = set(report.get('images_prunable', []))
+            listed = []
+            for directory in journal:
+                reason = _journal_reason(directory, active_dir)
+                if reason is None or (reason == 'images_not_pruned' and directory.name in images_next):
+                    listed.append(directory.name)
+            if listed:
+                report['journal_prunable'] = listed
+        elif journal:
+            pruned = []
+            for directory in journal:
+                reason, done = _prune_journal(directory, active_dir)
+                if done:
+                    pruned.append(done)
+                elif reason:
+                    report.setdefault('journal_kept', {})[directory.name] = reason
+            if pruned:
+                report['journal_pruned'] = pruned
         return report
 
 

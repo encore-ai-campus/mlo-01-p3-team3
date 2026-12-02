@@ -46,8 +46,8 @@ class FileParallelTests(unittest.TestCase):
                 self.assertEqual(len(owners), 2)
                 self.assertTrue(all(len(v) == 1 for v in owners.values()))
                 self.assertTrue(all(r['status_code'] == 200 for r in store.current_report()['requests']))
-                product = store.directory / 'products/danawa_11.json'
-                self.assertEqual(json.loads(product.read_text(encoding='utf-8'))['categories'], normal[0]['categories'])
+                self.assertEqual(store.load_normalized(('danawa', '11'))['categories'], normal[0]['categories'])
+                self.assertFalse((store.directory / 'products').exists())  # jsonl-v2: no per-product files
                 self.assertFalse(list(store.directory.glob('*.sqlite*')))
         client.close()
 
@@ -62,19 +62,18 @@ class FileParallelTests(unittest.TestCase):
         self.assertEqual(len(raw), 3)
         client.close()
 
-    def test_incomplete_tail_and_missing_product_mirror_recover_from_jsonl(self):
+    def test_incomplete_tail_recovers_from_jsonl(self):
         adapter = DanawaAdapter()
         with tempfile.TemporaryDirectory() as root:
             with open_collection(Path(root), adapter, {}) as store:
                 client = RequestClient(None, interval=0, session=FakeSession({adapter.category_url('1'): listing('11')}))
                 collect(adapter, client, [Category('1')], total_limit=None, collect_details=False, checkpoint=store)
                 directory = store.directory
-            (directory / 'products/danawa_11.json').unlink()
             with (directory / 'checkpoint_events.jsonl').open('ab') as stream:
                 stream.write(b'{"event":')
-            restored = CollectionCheckpoint(directory, adapter, {}, repair_files=True)
+            restored = CollectionCheckpoint(directory, adapter, {})
             self.assertEqual(len(restored), 1)
-            self.assertTrue((directory / 'products/danawa_11.json').is_file())
+            self.assertEqual(restored.load(('danawa', '11'))['product_id'], '11')
             restored.save([], restored.current_report(), [])
             self.assertEqual(len(CollectionCheckpoint(directory, readonly=True)), 1)
 

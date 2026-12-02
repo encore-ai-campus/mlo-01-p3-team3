@@ -89,9 +89,6 @@ def show_progress(event):
         total = event['total']
         percent = 100 * event['completed'] / total if total else 100
         text = f"[이력 복원] {percent:.1f}% / {event['completed'] / 1048576:.1f}/{total / 1048576:.1f} MB / 상품 {event['products']}개 / {event['elapsed']:.1f}초"
-    elif stage == 'checkpoint_files':
-        text = (f"[상품 파일 복구] {event['completed']}/{event['total']}개 / {event['elapsed']:.1f}초"
-                if event['total'] else '[상품 파일 복구] 대상 없음 / 저장 완료한 파일 검사 생략')
     elif stage == 'checkpoint_ready':
         text = f"[복원 완료] 상품 {event['products']}개 / {event['elapsed']:.1f}초"
     elif stage == 'request':
@@ -222,7 +219,8 @@ def main() -> int:
                         help="저장소 설정이 있을 때 주소의 _v만 다른 사진 중 매 실행 다시 받아 교체 여부를 볼 수. 기본 1000")
     parser.add_argument("--resume-from", type=Path, help="지정한 작업의 저장 지점에서 재개")
     parser.add_argument("--new-run", action="store_true", help="미완료 작업 재개 대신 새 작업 시작")
-    parser.add_argument("--repair-files", action="store_true", help="개별 상품 JSON 전체 검사·복구. 외부 삭제·손상 시 사용하며 재개 준비가 오래 걸릴 수 있음")
+    parser.add_argument("--repair-files", action="store_true",
+                        help="더 이상 쓰지 않음. 상품별 JSON(product_raw/, products/)은 만들지 않으므로 안내만 출력하고 끝남")
     parser.add_argument("--export-from", type=Path, help="진행 중/중단된 체크포인트를 JSONL로 내보내기. 수집 요청 없음")
     parser.add_argument("--detail-refresh", choices=REFRESH_MODES, default="all",
                         help="all은 상세 전부 요청, changed는 직전 완료 실행과 목록 지문이 같은 상품의 상세 재사용")
@@ -236,8 +234,17 @@ def main() -> int:
     args = parser.parse_args()
     if args.check_pagination:
         return check_pagination(args.pagination_template, args.timeout)
+    if args.repair_files:
+        # Per-product files are no longer written (storage jsonl-v2); nothing to repair, nothing collected.
+        print("[안내] 상품별 파일(product_raw/, products/)은 더 이상 만들지 않습니다. 수집은 하지 않았습니다. "
+              "상품 확인은 실행 폴더의 product_raw.jsonl·products.jsonl 또는 --export-from으로 하세요.", flush=True)
+        return 0
     if args.export_from:
-        print(json.dumps({"export": str(export_checkpoint(args.export_from)), "requests": 0}, ensure_ascii=False))
+        try:
+            exported = export_checkpoint(args.export_from)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        print(json.dumps({"export": str(exported), "requests": 0}, ensure_ascii=False))
         return 0
     if args.resume_from and args.new_run:
         parser.error("--resume-from and --new-run cannot be combined")
@@ -306,7 +313,7 @@ def main() -> int:
     opened = False
     try:
         with open_collection(args.output, adapter, config, args.resume_from, args.new_run,
-                             progress=show_progress, repair_files=args.repair_files,
+                             progress=show_progress,
                              image_policy_version=RETRY_POLICY_VERSION if args.download_images else None) as checkpoint:
             opened = True
             destination = checkpoint.directory
