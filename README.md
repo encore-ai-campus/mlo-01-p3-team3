@@ -24,9 +24,9 @@
 
 ### 시연 동영상
 
-[로컬 MVP 시연 영상 보기·다운로드 (MP4, 약 3MB)](assets/videos/local-mvp-full-flow-fast-sketch.mp4)
+![로컬 MVP 시연: 사진에 스케치로 위치를 표시하고 상품을 추천받는 전체 흐름](assets/videos/local-mvp-full-flow-fast-sketch.webp)
 
-저장소에 포함한 영상 파일입니다. GitHub에서 링크를 열어 확인하거나 다운로드해 재생할 수 있습니다. 로컬 시연 녹화이며 운영 환경의 전체 연동 완료를 의미하지 않습니다.
+위 움직이는 이미지는 시연 영상(14초)을 1280×720, 초당 약 15장으로 줄인 것입니다. 원본 화질은 [MP4 영상(약 3MB)](assets/videos/local-mvp-full-flow-fast-sketch.mp4)을 내려받아 확인할 수 있습니다. 로컬 시연 녹화이며 운영 환경의 전체 연동 완료를 의미하지 않습니다.
 
 ### 브랜드 캐릭터 · 카피사우루스
 
