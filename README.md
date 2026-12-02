@@ -24,9 +24,9 @@
 
 ### 시연 동영상
 
-[로컬 MVP 시연 영상 보기·다운로드 (MP4, 약 3MB)](assets/videos/local-mvp-full-flow-fast-sketch.mp4)
+![로컬 MVP 시연: 사진에 스케치로 위치를 표시하고 상품을 추천받는 전체 흐름](assets/videos/local-mvp-full-flow-fast-sketch.webp)
 
-저장소에 포함한 영상 파일입니다. GitHub에서 링크를 열어 확인하거나 다운로드해 재생할 수 있습니다. 로컬 시연 녹화이며 운영 환경의 전체 연동 완료를 의미하지 않습니다.
+위 움직이는 이미지는 시연 영상(14초)을 1280×720, 초당 약 15장으로 줄인 것입니다. 원본 화질은 [MP4 영상(약 3MB)](assets/videos/local-mvp-full-flow-fast-sketch.mp4)을 내려받아 확인할 수 있습니다. 로컬 시연 녹화이며 운영 환경의 전체 연동 완료를 의미하지 않습니다.
 
 ### 브랜드 캐릭터 · 카피사우루스
 
@@ -287,7 +287,7 @@ Kafka·Spark를 주 처리 경로로 유지한 채 구조를 처음부터 다시
 
 - **앱:** [원본 서비스](src/demo_sketchon/README.md) · [시연 MVP](src/local_demo/README.md) · [분리·검증 기록](docs/interior-recommender/local-demo.md) · [시연 실행기](scripts/Start-LocalDemo.ps1)
 - **추천:** [워커·복구·실행 계약](docs/interior-recommender/execution.md) · [서버 카탈로그](docs/interior-recommender/server-catalog.md)
-- **파이프라인(v2):** [실행 안내](src/data_pipeline_v2/README.md) · [책임별 구조](src/data_pipeline_v2/docs/architecture.md) · [서버 이전](src/data_pipeline_v2/docs/server-migration.md) · [성능 개선 이력](src/data_pipeline_v2/docs/performance-history.md) · [원천 적재 계측과 개선](src/data_pipeline_v2/docs/ingest-measurement-20261103.md)
+- **파이프라인(v2):** [재설계 결정](docs/design/15-pipeline-redesign-decision.md) · [재설계 전체 설계안](docs/design/16-pipeline-redesign-plan.md) · [실행 안내](src/data_pipeline_v2/README.md) · [책임별 구조](src/data_pipeline_v2/docs/architecture.md) · [서버 이전](src/data_pipeline_v2/docs/server-migration.md) · [성능 개선 이력](src/data_pipeline_v2/docs/performance-history.md) · [원천 적재 계측과 개선](src/data_pipeline_v2/docs/ingest-measurement-20261103.md)
 - **파이프라인(v1):** [실행 안내](src/data_pipeline/README.md) · [실서버 검증 기록](src/data_pipeline/docs/service_validation_20261018.md) · [책임별 코드·문서 라우팅](src/data_pipeline/docs/code-routing.md)
 - **수집기:** [실행·운영 안내](src/commerce_crawler/README.md)
 - **추천 카탈로그·로컬 임베딩:** [서버 카탈로그와 모델 비교](docs/interior-recommender/server-catalog.md) · [이미지 이용 승인 결정](docs/design/14-product-image-usage.md)
