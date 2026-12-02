@@ -1,0 +1,11 @@
+{
+  "runs_root": "/var/lib/pj3/product-pipeline/nifi/collector/runs",
+  "work_dir": "/var/lib/pj3/product-pipeline/nifi/handoff-work",
+  "transfer": ["/usr/bin/rsync", "-a", "--delete", "-e", "/usr/bin/ssh -F /etc/pj3/handoff/ssh.conf", "{snapshot}/", "pj3-ingest-master:snapshots/{snapshot_id}/"],
+  "remote_ingest": ["/usr/bin/ssh", "-F", "/etc/pj3/handoff/ssh.conf", "pj3-ingest-master", "ingest {snapshot_id}"],
+  "production_environments": ["pj3-danawa"],
+  "max_jobs": 1,
+  "max_attempts": 3,
+  "stale_hours": 6,
+  "timeout_seconds": 21600
+}
